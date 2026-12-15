@@ -36,3 +36,7 @@ dkms status -m dxm1-open
 ## License
 
 Everything under `driver/` is GPL-2.0-only ([LICENSE](LICENSE)). The Thunderbolt scripts and udev rule under `thunderbolt-linux/` are Apache-2.0. Upstream source and copyright details are in [NOTICE](NOTICE).
+
+## Trademarks
+
+Independent community project; not affiliated with, endorsed by, or sponsored by DEEPX Co., Ltd. DEEPX and DX-M1 are trademarks or registered trademarks of DEEPX Co., Ltd.
