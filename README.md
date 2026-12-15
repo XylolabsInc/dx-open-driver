@@ -19,6 +19,8 @@ dkms status -m dxm1-open
 
 Options, uninstall, and ABI tuning: [driver/README.md](driver/README.md). Thunderbolt/USB4 udev setup: [thunderbolt-linux/README.md](thunderbolt-linux/README.md).
 
+[Engineering documentation](docs/README.md)
+
 ## ABI Compatibility
 
 | dxm1-open | Execution ABI | dx-open-runtime |
