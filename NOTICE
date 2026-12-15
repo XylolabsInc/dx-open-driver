@@ -1,5 +1,5 @@
 dx-open-driver
-Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 The patches under driver/patches/ and the files under driver/ are licensed
 under GNU GPL version 2 only (SPDX-License-Identifier: GPL-2.0-only). See
