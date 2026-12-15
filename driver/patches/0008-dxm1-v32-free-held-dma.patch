@@ -1,5 +1,5 @@
 SPDX-License-Identifier: GPL-2.0-only
-Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 Date: 2026-12-15
 Subject: [PATCH 8/9] Free held DMA memory after a channel reset
 
