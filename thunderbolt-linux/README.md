@@ -3,7 +3,7 @@
 
 # DX-M1 over Thunderbolt 3/4 and USB4
 
-Setup helper for DX-M1 (`1ff4:0100`) in PCIe-tunneled Thunderbolt/USB4 M.2 enclosures. Installs [`dxm1-open 3.0.0`](../driver/README.md) (which includes [0001-dxm1-thunderbolt-usb4-resilience.patch](../driver/patches/0001-dxm1-thunderbolt-usb4-resilience.patch)), udev permissions (`dxnpu`, mode `0660`), and `boltctl` authorization.
+Setup helper for DX-M1 (`1ff4:0100`) in PCIe-tunneled Thunderbolt/USB4 M.2 enclosures. Installs [`dxm1-open 3.2.2`](../driver/README.md) (which includes [0001-dxm1-thunderbolt-usb4-resilience.patch](../driver/patches/0001-dxm1-thunderbolt-usb4-resilience.patch)), udev permissions (`dxnpu`, mode `0660`), and `boltctl` authorization.
 
 ## Install
 

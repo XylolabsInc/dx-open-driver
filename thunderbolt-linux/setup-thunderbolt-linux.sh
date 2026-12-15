@@ -59,4 +59,4 @@ for class in dxrt dx_dma; do
     udevadm trigger --action=change --subsystem-match="$class"
 done
 udevadm settle --timeout=15
-echo "Installed dxm1-open 3.0.0 and Thunderbolt udev rules. Run verify-thunderbolt-hotplug.sh to check."
+echo "Installed dxm1-open 3.2.2 and Thunderbolt udev rules. Run verify-thunderbolt-hotplug.sh to check."
