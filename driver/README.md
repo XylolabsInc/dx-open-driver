@@ -21,7 +21,7 @@ sudo env DX_SOURCE=/path/to/dx_rt_npu_linux_driver bash driver/install.sh
 
 `install.sh` stages `/usr/src/dxm1-open-3.2.2`, removes older `dxrt-driver-dkms` or `dxm1-open` DKMS entries, builds and installs `dxm1-open 3.2.2` (`AUTOINSTALL="yes"`), and loads `dxrt_driver`. Device nodes default to mode `0660`; grant access via a udev rule (e.g. `SUBSYSTEM=="dxrt", GROUP="dxnpu", MODE="0660"`).
 
-Check the installed version and capabilities.
+Check the installed version and capabilities (`dx_open_rt` comes from [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime)).
 
 ```sh
 dkms status -m dxm1-open
@@ -46,7 +46,7 @@ DX_SOURCE=/path/to/dx_rt_npu_linux_driver bash driver/build.sh "$out"
 
 ## Execution ABI 3
 
-Struct layouts are defined in [runtime/dx_uapi.hpp](../runtime/dx_uapi.hpp) and patched `modules/include/dx_fast.h`.
+Struct layouts are defined in the patched `modules/include/dx_fast.h`. [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime) keeps a userspace copy of them.
 
 | ioctl | Number | Purpose |
 | --- | --- | --- |
@@ -146,7 +146,7 @@ The following `dxrt_driver` parameters are writable under
 | `fast_opt` | `0x15f` | Bit mask below; `0` restores the 3.0.0 sequence |
 | `fast_keepalive_us`, `fast_keepalive_cpu` | `0`, `-1` | Read one message-RAM word every N µs on that CPU for 20 ms after each call |
 | `fast_qos_us` | `-1` | CPU wakeup-latency limit held while a fast window is mapped |
-| `fast_trace` | `0` | Copy per-call phase stamps to byte 2048 of the results page (`runtime/dx_uapi.hpp`, `fast_trace_*`) |
+| `fast_trace` | `0` | Copy per-call phase stamps to byte 2048 of the results page (layout in the patched `modules/include/dx_fast_trace.h`) |
 | `fast_bound` | `1` | `npu_bound_op` for bit 7 |
 | `fast_fault`, `dx_dma fast_dma_fault` | `0` | Test only, one shot: fail the next reply / abandon the next polled DMA block (`1`) or device-to-host block (`2`) |
 
@@ -174,4 +174,4 @@ The following measurements are from 3.1.0 on one DX-M1 (Ryzen 5 9600X host, PCIe
 | default `0x15f` | 71.7 | 52.16 | 25.80 |
 | default + `fast_keepalive_us=10 fast_keepalive_cpu=11` | 69.4 | n/a | n/a |
 
-See [NOTICE](../NOTICE) for GPL-2.0-only terms and upstream copyright notices.
+See [LICENSE](../LICENSE) for the GPL-2.0-only terms and [NOTICE](../NOTICE) for upstream copyright notices.
