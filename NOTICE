@@ -10,6 +10,13 @@ https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.0
 Copyright in the upstream files remains with DEEPX and the contributors
 identified in the source notices.
 
+The upstream repository's top-level LICENSE file is a DEEPX proprietary
+notice, but the kernel module sources it ships, including every file these
+patches touch, carry SPDX-License-Identifier: GPL-2.0 headers and declare
+MODULE_LICENSE("GPL v2"). The modules also use GPL-only kernel symbols and
+include code derived from the Linux kernel's dw-edma driver. These patches
+follow the per-file GPL-2.0 terms.
+
 The Thunderbolt/USB4 setup scripts, udev rule and README under
 thunderbolt-linux/ are licensed under the Apache License, Version 2.0
 (SPDX-License-Identifier: Apache-2.0), as their file headers state. See
