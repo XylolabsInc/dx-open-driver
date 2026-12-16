@@ -52,7 +52,7 @@ Structs are defined in patched `modules/include/dx_fast.h` (mirrored in [dx-open
 | `FAST_CAPS` | `0x80184440` | Query ABI version (`3`), max ops (`32`), plan slots (`1024`), mapping limit (`1 MiB`, results page included), max spin (`2000 µs`), channels (`3`) |
 | `FAST_PLAN` | `0x43284441` | Register a single-graph or batch execution plan in slot `0..1023` |
 | `EXEC_SYNC` | `0x4442` | Execute one planned graph synchronously over mapped or pinned DMA |
-| `EXEC_BATCH` | `0x4443` | Dispatch `2..32` independent graphs sharing one input across up to 3 NPU channels |
+| `EXEC_BATCH` | `0x4443` | Dispatch `2..32` independent graphs sharing one input, up to 3 in flight across the 3 firmware response channels (firmware assigns each response channel; channel-to-core mapping is unknown) |
 
 ## Execution ABI 4 extensions
 

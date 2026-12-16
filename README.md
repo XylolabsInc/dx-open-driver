@@ -25,7 +25,7 @@ Options, uninstall, and ABI tuning: [driver/README.md](driver/README.md). Thunde
 | --- | --- | --- |
 | 3.0.0 | 3 (`EXEC_SYNC`, `EXEC_BATCH`) | Synchronous |
 | 3.1.0 | 3 (lower dispatch latency) | Synchronous |
-| 3.2.2 | 3 + ABI 4 (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) | Sync + async submit |
+| 3.2.2 | 3 + ABI 4 (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) | Synchronous `Session` (async/chain via `dx_uapi` probes) |
 
 ## License
 
