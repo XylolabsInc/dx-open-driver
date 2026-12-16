@@ -2,7 +2,7 @@
 
 # Driver engineering documentation
 
-`dxm1-open` is a DKMS patch series for the DX-M1 PCIe driver. Follow the [build and install instructions](../driver/README.md) to stage the modules, and use the [runtime device guide](https://github.com/XylolabsInc/dx-open-runtime) for the userspace API.
+`dxm1-open` is a DKMS patch series for the DX-M1 PCIe driver. See [driver/README.md](../driver/README.md) to build and install, and [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime) for the userspace API.
 
 | Topic | Where to look |
 | --- | --- |
