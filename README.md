@@ -3,7 +3,7 @@
 
 # dx-open-driver
 
-`dxm1-open 3.2.2` DKMS patches for the DEEPX DX-M1 Linux driver (`dx_dma`, `dxrt_driver`, based on [dx_rt_npu_linux_driver v2.7.0](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.0)) over PCIe and Thunderbolt/USB4. Keeps `DXRT_IOCTL_MESSAGE` intact so existing `libdxrt.so` clients still run; new execution ioctls are used by [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
+`dxm1-open 3.2.2` DKMS patchset for the DEEPX DX-M1 Linux driver (`dx_dma`, `dxrt_driver`, based on [dx_rt_npu_linux_driver v2.7.0](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.0)) over PCIe and Thunderbolt/USB4. `DXRT_IOCTL_MESSAGE` stays intact for existing `libdxrt.so` clients; new execution ioctls serve [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
 
 ## Install
 
@@ -17,9 +17,7 @@ sudo env DX_SOURCE="$PWD/../dx_rt_npu_linux_driver" bash driver/install.sh
 dkms status -m dxm1-open
 ```
 
-Options, uninstall, and ABI tuning: [driver/README.md](driver/README.md). Thunderbolt/USB4 udev setup: [thunderbolt-linux/README.md](thunderbolt-linux/README.md).
-
-[Engineering documentation](docs/README.md)
+Options, uninstall, and ABI tuning: [driver/README.md](driver/README.md). Thunderbolt/USB4 udev setup: [thunderbolt-linux/README.md](thunderbolt-linux/README.md). [Engineering documentation](docs/README.md).
 
 ## ABI Compatibility
 
