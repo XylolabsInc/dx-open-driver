@@ -8,7 +8,7 @@ A reply matching expected owner and ID retires its request even on bad status or
 
 When retirement is uncertain (3 s per-reply timeout, queue-lock timeout, or enqueue-ACK timeout), the driver fences the device (`EIO` for all clients). Closing an fd with an outstanding job drains accepted requests without refilling or D2H; missing retirement still requires recovery ([patch 0004](../driver/patches/0004-dxm1-v32-window-async-pdma.patch), [patch 0007](../driver/patches/0007-dxm1-v32-no-lockout.patch)).
 
-Stop clients and run `--recover` before `IDENTIFY` (sends `DXRT_CMD_RECOVERY` first: resets DMA channels, reboots firmware, and re-enables queues; [recovery contract](../driver/README.md#execution-abi-4-extensions)):
+Stop clients and run `--recover` before `IDENTIFY` (sends `DXRT_CMD_RECOVERY` first: resets DMA channels, reboots firmware, and re-enables queues):
 
 ```sh
 sudo dx_open_rt --recover /dev/dxrt0
