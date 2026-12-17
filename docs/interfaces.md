@@ -6,7 +6,7 @@ Character device: `/dev/dxrtN`. Legacy `DXRT_IOCTL_MESSAGE` (`0x40184400`) carri
 
 ## Execution ABI
 
-Defined in patched `modules/include/dx_fast.h` ([ABI 3](../driver/README.md#execution-abi-3), [ABI 4](../driver/README.md#execution-abi-4-extensions)). `EXEC_SYNC`, `EXEC_BATCH`, `EXEC_SUBMIT`, and `EXEC_WAIT` take an integer slot; capability, plan, and chain calls take struct pointers.
+Defined in patched `modules/include/dx_fast.h` (mirrored in [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime)). `EXEC_SYNC`, `EXEC_BATCH`, `EXEC_SUBMIT`, and `EXEC_WAIT` take an integer slot; capability, plan, and chain calls take struct pointers.
 
 | ioctl | Request | Contract |
 | --- | --- | --- |

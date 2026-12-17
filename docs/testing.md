@@ -12,7 +12,19 @@
 | 0004 | 3.2.0 builds on Linux `7.0.0-48-generic`; offline UBSan harness (reordering, bad/dup waits, refill, close drain, chains, SG fallback/quarantine) and emulated endpoint (ENOMEM, byte parity). |
 | 0005 to 0009 | Clean nine-patch apply on v2.7.0; static review of ABI 3/4 caps, opt-in/bounded SG, error retirement and lock release, reset ordering, failed status reads, ACK cleanup. Live repeat-fault/reclaim open. |
 
-Links: [changes-from-upstream.md](changes-from-upstream.md), [3.1.0 fault-test commit](https://github.com/XylolabsInc/dx-open-driver/commit/1a56eaa), [dispatch latency](../driver/README.md#dispatch-latency).
+Links: [changes-from-upstream.md](changes-from-upstream.md), [3.1.0 fault-test commit](https://github.com/XylolabsInc/dx-open-driver/commit/1a56eaa).
+
+## Dispatch latency
+
+3.1.0 measurements on AMD Ryzen 5 9600X (6C/12T), AMD B850, 64 GB (2x32 GB) DDR5-5200, 2 TB NVMe SSD (PCIe 5.0 x4, 32 GT/s), Ubuntu 26.04.1 LTS (Linux 7.0.0-48-generic), DEEPX DX-M1 (4 GB, PCIe 3.0 x4, 8 GT/s), firmware 2.7.6, byte-identical outputs. Per call: 8 LFM3-1.7B layer graphs, 300 calls each, 100 µs gap, wall minus firmware time, median of 3 alternating rounds. Decode: 128-token prompt, 128 greedy tokens, MTP off, 3 alternating pairs.
+
+| Setting | µs per call | LFM3-1.7B ms/token | Qwen3-0.6B ms/token |
+| --- | ---: | ---: | ---: |
+| `fast_opt=0` (3.0.0 sequence) | 116.8 | 55.72 | 29.86 |
+| default `0x15f` | 71.7 | 52.16 | 25.80 |
+| default + `fast_keepalive_us=10 fast_keepalive_cpu=11` | 69.4 | n/a | n/a |
+
+~36 µs per call is firmware time between queue release doorbell and reply outside `inf_time`, independent of graph size or host settings.
 
 ## Reproduce the checks
 

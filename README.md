@@ -17,7 +17,7 @@ sudo env DX_SOURCE="$PWD/../dx_rt_npu_linux_driver" bash driver/install.sh
 dkms status -m dxm1-open
 ```
 
-See [driver/README.md](driver/README.md) for install options, uninstall, and ABI tuning, [thunderbolt-linux/README.md](thunderbolt-linux/README.md) for Thunderbolt/USB4 udev setup, and [docs/README.md](docs/README.md) for architecture docs.
+See [driver/README.md](driver/README.md) for install and build options, [thunderbolt-linux/README.md](thunderbolt-linux/README.md) for Thunderbolt/USB4 udev setup, and [docs/README.md](docs/README.md) for ABI, DMA, and tuning docs.
 
 ## ABI compatibility
 
