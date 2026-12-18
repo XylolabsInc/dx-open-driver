@@ -1,4 +1,5 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-2.0-only
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
 # Driver interfaces
 
@@ -21,7 +22,9 @@ Defined in patched `modules/include/dx_fast.h` (mirrored in [dx-open-runtime](ht
 
 ABI 3 always advertises the 1 MiB cap. ABI 4 is optional (bits 0, 1, 2 = async, polled SG, chains; stay on ABI 3 on `EINVAL`, `ENOTTY`, or `EOPNOTSUPP`; bit 1 sets only when `fast_opt` bit 9 is set and effective SG block cap `> 0`; [patch 0009](../driver/patches/0009-dxm1-v32-reclaim-hardening.patch), [patch 0005](../driver/patches/0005-dxm1-v32-abi3-cap-sg-blocks.patch)).
 
-One outstanding job per file (`EBUSY` on plan update, another exec, or scheduler delete; `EINVAL` on wrong wait slot leaves job intact). Read 40-byte result records in page 0 only after completion; device-wide `req_id` and per-session matching handle out-of-order replies. Chains inspect every plan before DMA (`SKIP_OUT` producer, `SKIP_IN` consumer, both interior; matching offset, byte count, and tensor layout; [patch 0004](../driver/patches/0004-dxm1-v32-window-async-pdma.patch), [patch 0007](../driver/patches/0007-dxm1-v32-no-lockout.patch)).
+Only one job may be outstanding per file (`EBUSY` on plan update, another exec, or scheduler delete; `EINVAL` on a mismatched wait slot leaves the job intact). Read 40-byte result records in page 0 only after completion; device-wide `req_id` and per-session matching handle out-of-order replies.
+
+Chains inspect every plan before DMA: the producer sets `SKIP_OUT`, the consumer sets `SKIP_IN`, interior steps set both, and each link requires matching offset, byte count, and tensor layout ([patch 0004](../driver/patches/0004-dxm1-v32-window-async-pdma.patch), [patch 0007](../driver/patches/0007-dxm1-v32-no-lockout.patch)).
 
 ## Sysfs
 

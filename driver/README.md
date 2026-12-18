@@ -12,7 +12,9 @@ Full rationale and verification notes live in [docs/changes-from-upstream.md](..
 - `0001`: [Thunderbolt/USB4 PCIe lifetime and link recovery](patches/0001-dxm1-thunderbolt-usb4-resilience.patch)
 - `0002`: [Shared DMA mappings, `EXEC_SYNC`, 3-core `EXEC_BATCH`](patches/0002-dxm1-exec.patch)
 - `0003`: [Polled DMA, fewer message-RAM reads, response-slot polling](patches/0003-dxm1-dispatch-latency.patch)
-- `0004` to `0009`: [4 MiB window, polled SG, async execution](patches/0004-dxm1-v32-window-async-pdma.patch), [ABI 3 mapping cap](patches/0005-dxm1-v32-abi3-cap-sg-blocks.patch), [opt-in polled SG](patches/0006-dxm1-v32-sg-opt-in.patch), [no device fence on late/mismatched replies](patches/0007-dxm1-v32-no-lockout.patch), [abandoned DMA reclaim](patches/0008-dxm1-v32-free-held-dma.patch), [reclaim hardening](patches/0009-dxm1-v32-reclaim-hardening.patch)
+- `0004`: [4 MiB window, polled SG, async execution, and chains](patches/0004-dxm1-v32-window-async-pdma.patch)
+- `0005` / `0006`: [ABI 3 1 MiB mapping cap](patches/0005-dxm1-v32-abi3-cap-sg-blocks.patch) and [opt-in polled SG](patches/0006-dxm1-v32-sg-opt-in.patch)
+- `0007` to `0009`: [no device fence on late/mismatched replies](patches/0007-dxm1-v32-no-lockout.patch), [abandoned DMA reclaim](patches/0008-dxm1-v32-free-held-dma.patch), and [reclaim hardening](patches/0009-dxm1-v32-reclaim-hardening.patch)
 
 ## Install (DKMS)
 

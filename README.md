@@ -17,7 +17,7 @@ sudo env DX_SOURCE="$PWD/../dx_rt_npu_linux_driver" bash driver/install.sh
 dkms status -m dxm1-open
 ```
 
-See [driver/README.md](driver/README.md) for install and build options, [thunderbolt-linux/README.md](thunderbolt-linux/README.md) for Thunderbolt/USB4 udev setup, and [docs/README.md](docs/README.md) for ABI, DMA, and tuning docs.
+See [driver/README.md](driver/README.md) for install and build options, [thunderbolt-linux/README.md](thunderbolt-linux/README.md) for Thunderbolt/USB4 udev setup, [docs/README.md](docs/README.md) for ABI, DMA, and tuning docs, and [dx-open-suite](https://github.com/XylolabsInc/dx-open-suite) for the combined driver, runtime, and compiler stack.
 
 ## ABI compatibility
 
@@ -25,7 +25,7 @@ See [driver/README.md](driver/README.md) for install and build options, [thunder
 | --- | --- | --- |
 | 3.0.0 | 3 (`EXEC_SYNC`, `EXEC_BATCH`) | Synchronous |
 | 3.1.0 | 3 (lower dispatch latency) | Synchronous |
-| 3.2.2 | 3 + ABI 4 (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) | Synchronous `Session` (async/chain via `dx_uapi` probes) |
+| 3.2.2 | 3 + ABI 4 (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) | Synchronous `Session` by default; opt-in `--async-reap`, `Session::run_chain`, and `dx_uapi` probes |
 
 ## License
 
