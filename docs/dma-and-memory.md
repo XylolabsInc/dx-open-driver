@@ -1,4 +1,5 @@
-<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- SPDX-License-Identifier: GPL-2.0-only
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
 # DMA and memory
 
@@ -18,6 +19,8 @@ In a shared-input batch, input copies once. Each graph shares the start offset w
 
 ## Copy engines and fallback
 
-By default, small coherent transfers program and poll eDMA channel 0 directly (sharing run/ownership locks with dmaengine) and registered buffers use dmaengine. With `fast_opt` bit 9 set, registered buffers use polled SG (coalescing adjacent segments, splitting at 1 MiB within segment limits, max 32 MiB/direction). Busy channels or excessive block counts fall back to dmaengine before the first doorbell; partial failures abort without replay. Trace words 37 and 38 count H2D and D2H polled blocks (`0` = skipped or dmaengine) ([patch 0003](../driver/patches/0003-dxm1-dispatch-latency.patch), [patch 0004](../driver/patches/0004-dxm1-v32-window-async-pdma.patch), [patch 0006](../driver/patches/0006-dxm1-v32-sg-opt-in.patch)).
+By default, small coherent transfers program and poll eDMA channel 0 directly (sharing run and ownership locks with dmaengine), while registered buffers use dmaengine.
+
+Setting `fast_opt` bit 9 enables polled SG for registered buffers (coalescing adjacent segments, splitting at 1 MiB within segment limits, up to 32 MiB per direction). Busy channels or excessive block counts fall back to dmaengine before the first doorbell; partial failures abort without replay. Trace words 37 and 38 count H2D and D2H polled blocks (`0` means skipped or dmaengine; [patch 0003](../driver/patches/0003-dxm1-dispatch-latency.patch), [patch 0004](../driver/patches/0004-dxm1-v32-window-async-pdma.patch), [patch 0006](../driver/patches/0006-dxm1-v32-sg-opt-in.patch)).
 
 On a failed stop, the driver retains the coherent window or quarantines the registration (still pinned/charged, hidden from lookup) past file close until the engine is safe ([recovery-and-reset.md](recovery-and-reset.md#held-memory)).
