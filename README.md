@@ -1,7 +1,21 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only
      Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
-# dx-open-driver
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/assets/xylolabs-lockup-dark.svg">
+    <img src="https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/assets/xylolabs-lockup.svg" alt="Xylolabs" width="320">
+  </picture>
+</p>
+
+<h1 align="center">dx-open-driver</h1>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--2.0--only-555555" alt="GPL-2.0-only license"></a>
+  <img src="https://img.shields.io/badge/language-Shell-007ec6" alt="Language Shell">
+  <a href="https://huggingface.co/collections/Xylolabs/deepx-npu-6b1e5fb272765c22db796cf5"><img src="https://img.shields.io/badge/Hugging%20Face-collection-ffbf00" alt="Hugging Face collection"></a>
+  <a href="docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
+</p>
 
 This DKMS patchset supports DEEPX DX-M1 over PCIe and Thunderbolt/USB4. Run the installer from the checkout after [cloning the upstream driver alongside it](#install).
 
