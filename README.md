@@ -3,7 +3,15 @@
 
 # dx-open-driver
 
-`dxm1-open 3.2.2` DKMS patchset for the DEEPX DX-M1 Linux driver (`dx_dma`, `dxrt_driver`, based on [dx_rt_npu_linux_driver v2.7.0](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.0)) over PCIe and Thunderbolt/USB4. `DXRT_IOCTL_MESSAGE` stays intact for `libdxrt.so` clients; new execution ioctls serve [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
+This DKMS patchset supports DEEPX DX-M1 over PCIe and Thunderbolt/USB4. Run the installer from the checkout after [cloning the upstream driver alongside it](#install).
+
+```sh
+sudo env DX_SOURCE="$PWD/../dx_rt_npu_linux_driver" bash driver/install.sh
+```
+
+On DX-M1 firmware 2.7.6, driver 3.1.0 had a median dispatch overhead of [71.7 µs per call](docs/testing.md#dispatch-latency) across eight LFM3-1.7B layer graphs with a 100 µs gap between calls.
+
+[Hugging Face collection](https://huggingface.co/collections/Xylolabs/deepx-npu-6b1e5fb272765c22db796cf5) · [Xylolabs](https://xylolabs.com)
 
 ## Install
 
