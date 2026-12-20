@@ -13,15 +13,15 @@ Recommended kernel boot options (IOMMU enabled):
 pcie_aspm.policy=performance pcie_port_pm=off pci=realloc,hpmmiosize=64M,hpmmioprefsize=512M,hpbussize=0x20
 ```
 
-Find enclosure UUID via `boltctl list`, stop DX-M1 clients, and run:
+Find enclosure UUID via `boltctl list`, stop DX-M1 clients, and run from the repository root (upstream `v2.7.0` is fetched automatically unless `DX_SOURCE` is set):
 
 ```sh
-sudo ./setup-thunderbolt-linux.sh --enroll UUID     # trust permanently
-sudo ./setup-thunderbolt-linux.sh --authorize UUID  # one-time authorize
-sudo ./setup-thunderbolt-linux.sh --no-bolt         # tunnel already authorized
+sudo ./install.sh --thunderbolt --enroll UUID     # trust permanently
+sudo ./install.sh --thunderbolt --authorize UUID  # one-time authorize
+sudo ./install.sh --thunderbolt                   # tunnel already authorized (--no-bolt)
 ```
 
-Add trusted users to `dxnpu` and re-login. Physical enclosure hotplug remains open on hardware.
+You can also invoke `./setup-thunderbolt-linux.sh` directly inside this directory with `--enroll UUID`, `--authorize UUID`, or `--no-bolt`. Add trusted users to `dxnpu` and re-login. Physical enclosure hotplug remains open on hardware.
 
 ## Verify
 

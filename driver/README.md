@@ -18,18 +18,24 @@ Full rationale and verification notes live in [docs/changes-from-upstream.md](..
 
 ## Install (DKMS)
 
-Requires kernel headers, `dkms`, `git`, `make`, and an upstream v2.7.0 tree (`DX_SOURCE`, defaults to `/usr/src/dxrt-driver-dkms-2.7.0-2` on upgrade). Stop DX-M1 clients first.
+Requires kernel headers, `dkms`, `git`, and `make`. Stop DX-M1 clients first. From the repository root, `install.sh` fetches upstream [DEEPX-AI/dx_rt_npu_linux_driver v2.7.0](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.0) automatically when `DX_SOURCE` is unset (or reuses `/usr/src/dxrt-driver-dkms-2.7.0-2` on upgrade):
 
 ```sh
-sudo env DX_SOURCE=/path/to/dx_rt_npu_linux_driver bash driver/install.sh
+sudo ./install.sh
 ```
 
-Stages `/usr/src/dxm1-open-3.2.2`, replaces prior `dxrt-driver-dkms` or `dxm1-open` entries, installs (`AUTOINSTALL="yes"`), and loads `dxrt_driver`. Device nodes use mode `0660`; grant access via udev (e.g., `SUBSYSTEM=="dxrt", GROUP="dxnpu", MODE="0660"`).
-
-Check version and capabilities with `dx_open_rt`:
+For offline or airgapped hosts, point `DX_SOURCE` at a local `v2.7.0` checkout:
 
 ```sh
-dkms status -m dxm1-open
+sudo env DX_SOURCE=/path/to/dx_rt_npu_linux_driver ./install.sh
+```
+
+This stages `/usr/src/dxm1-open-3.2.2`, replaces prior `dxrt-driver-dkms` or `dxm1-open` entries, installs (`AUTOINSTALL="yes"`), and loads `dxrt_driver`. Device nodes use mode `0660`; grant access via udev (e.g., `SUBSYSTEM=="dxrt", GROUP="dxnpu", MODE="0660"`).
+
+Check status, version, and capabilities:
+
+```sh
+./install.sh --status
 dx_open_rt --info
 dx_open_rt --caps
 ```
@@ -37,17 +43,16 @@ dx_open_rt --caps
 Uninstall (stop clients first):
 
 ```sh
-sudo rmmod dxrt_driver dx_dma
-sudo dkms remove -m dxm1-open -v 3.2.2 --all
-sudo rm -rf /usr/src/dxm1-open-3.2.2 && sudo depmod -a
+sudo ./install.sh --uninstall
 ```
 
 ## Build without installing
 
 ```sh
-out=$(mktemp -d /tmp/dxm1-build.XXXXXXXX)
-DX_SOURCE=/path/to/dx_rt_npu_linux_driver bash driver/build.sh "$out"
+make build OUT=/tmp/dxm1-open-build
 ```
+
+Pass `DX_SOURCE=/path/to/dx_rt_npu_linux_driver` for offline builds (or invoke `bash driver/build.sh "$out"` directly).
 
 ## Reference documentation
 

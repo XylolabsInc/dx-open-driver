@@ -7,20 +7,23 @@ set -euo pipefail
 HERE=$(cd -- "$(dirname -- "$0")" && pwd)
 ACTION="install"
 WITH_TB=0
+TB_ARGS=(--no-bolt)
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") [--status | --uninstall] [--thunderbolt]
+Usage: $(basename "$0") [--status | --uninstall] [--thunderbolt [--enroll UUID | --authorize UUID]]
 
 Options:
-  --status        Print DKMS, loaded modules, and /dev/dxrt* status (no root required)
-  --thunderbolt   Also install Thunderbolt/USB4 udev rules after DKMS install
-  --uninstall     Unload dxrt_driver/dx_dma and remove dxm1-open DKMS registration (requires root)
-  -h, --help      Show this help
+  --status          Print DKMS, loaded modules, and /dev/dxrt* status (no root required)
+  --thunderbolt     Also install Thunderbolt/USB4 udev rules (defaults to --no-bolt; pass --enroll/--authorize UUID for boltctl)
+  --enroll UUID     With --thunderbolt, permanently enroll enclosure UUID via boltctl
+  --authorize UUID  With --thunderbolt, one-time authorize enclosure UUID via boltctl
+  --uninstall       Unload dxrt_driver/dx_dma and remove dxm1-open DKMS registration (requires root)
+  -h, --help        Show this help
 
 Environment:
-  DX_SOURCE       Optional local checkout of DEEPX-AI/dx_rt_npu_linux_driver (v2.7.0).
-                  If omitted, v2.7.0 is fetched automatically unless DX_AUTO_FETCH=0.
+  DX_SOURCE         Optional local checkout of DEEPX-AI/dx_rt_npu_linux_driver (v2.7.0).
+                    If omitted, v2.7.0 is fetched automatically unless DX_AUTO_FETCH=0.
 EOF
 }
 
@@ -29,6 +32,11 @@ while [[ $# -gt 0 ]]; do
         --status) ACTION="status"; shift ;;
         --uninstall) ACTION="uninstall"; shift ;;
         --thunderbolt) WITH_TB=1; shift ;;
+        --enroll|--authorize)
+            WITH_TB=1
+            TB_ARGS=("$1" "${2:?Missing enclosure UUID}")
+            shift 2
+            ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -78,7 +86,8 @@ if [[ $ACTION == "uninstall" ]]; then
     exit 0
 fi
 
-bash "$HERE/driver/install.sh"
 if [[ $WITH_TB -eq 1 ]]; then
-    bash "$HERE/thunderbolt-linux/setup-thunderbolt-linux.sh"
+    bash "$HERE/thunderbolt-linux/setup-thunderbolt-linux.sh" "${TB_ARGS[@]}"
+else
+    bash "$HERE/driver/install.sh"
 fi
