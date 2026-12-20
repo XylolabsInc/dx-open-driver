@@ -12,7 +12,7 @@ When retirement is uncertain (3 s per-reply timeout, queue-lock timeout, or enqu
 Stop clients and run `--recover` before `IDENTIFY` (sends `DXRT_CMD_RECOVERY` first: resets DMA channels, reboots firmware, and re-enables queues):
 
 ```sh
-sudo dx_open_rt --recover /dev/dxrt0
+sudo "$(command -v dx_open_rt)" --recover /dev/dxrt0
 dx_open_rt --info
 dx_open_rt --caps
 ```
