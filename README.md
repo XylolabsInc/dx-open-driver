@@ -42,13 +42,13 @@ On Ubuntu, `sudo apt install dkms git build-essential "linux-headers-$(uname -r)
 installs the missing tools. We test with card firmware 2.7.6; read it after
 the install below.
 
-Clone `main` (the `v0.1.0` tag has no `install.sh`) and DEEPX's upstream
-driver at the pinned `v2.7.0` tag:
+Clone the `v0.1.1` release and DEEPX's upstream driver at its pinned
+`v2.7.0` tag:
 
 ```sh
 git clone --depth 1 --branch v2.7.0 https://github.com/DEEPX-AI/dx_rt_npu_linux_driver.git
 export DX_SOURCE="$PWD/dx_rt_npu_linux_driver"
-git clone https://github.com/XylolabsInc/dx-open-driver.git
+git clone --branch v0.1.1 --depth 1 https://github.com/XylolabsInc/dx-open-driver.git
 cd dx-open-driver
 ```
 
