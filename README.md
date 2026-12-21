@@ -23,49 +23,106 @@ and builds the `dx_dma` and `dxrt_driver` modules. DEEPX's `libdxrt.so` keeps
 working, and [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime)
 uses the extra execution ioctls.
 
-## Requirements
+## Quickstart (for agents)
 
-- A DX-M1 card (PCI ID `1ff4:0100`) in a PCIe slot or in a Thunderbolt 3/4 or
-  USB4 enclosure. We test with firmware 2.7.6.
-- Linux 6.12 or newer, with headers for the running kernel. We test on
-  Ubuntu 26.04.1 (Linux 7.0.0-48-generic).
-- `dkms`, `git`, `make`, `gcc`, kmod and psmisc (`fuser`).
-
-On Ubuntu:
+Check the host first. On a ready host each command prints what its comment
+says:
 
 ```sh
-sudo apt install dkms git build-essential "linux-headers-$(uname -r)" kmod psmisc
+uname -sm                                     # Linux x86_64 (tested: Ubuntu 26.04.1, Linux 7.0.0-48-generic)
+uname -r | awk -F. '{print ($1 > 6 || ($1 == 6 && $2 >= 12)) ? "kernel-ok" : "need Linux 6.12+"}'  # kernel-ok
+test -d "/lib/modules/$(uname -r)/build" && echo headers-ok                                       # headers-ok
+for c in dkms git make gcc modprobe fuser; do command -v "$c" >/dev/null || echo "missing $c"; done  # no output
+df -Pk . | awk 'NR==2 {print ($4 >= 1048576) ? "disk-ok" : "need 1 GiB"}'                          # disk-ok
+dkms status | grep -E '^(dxm1-open|dxrt-driver-dkms)'  # no output, or an older entry that install.sh replaces
+lspci -d 1ff4:0100                            # needs the device: one line per DX-M1 card
 ```
 
-## Install
+On Ubuntu, `sudo apt install dkms git build-essential "linux-headers-$(uname -r)" kmod psmisc`
+installs the missing tools. We test with card firmware 2.7.6; read it after
+the install below.
 
-Stop every program that uses the card, then run:
+Clone `main` (the `v0.1.0` tag has no `install.sh`) and DEEPX's upstream
+driver at the pinned `v2.7.0` tag:
 
 ```sh
+git clone --depth 1 --branch v2.7.0 https://github.com/DEEPX-AI/dx_rt_npu_linux_driver.git
+export DX_SOURCE="$PWD/dx_rt_npu_linux_driver"
 git clone https://github.com/XylolabsInc/dx-open-driver.git
 cd dx-open-driver
-sudo ./install.sh
-./install.sh --status
 ```
 
-`install.sh` fetches upstream v2.7.0 with `git`, applies the patches in
-`driver/patches/`, installs `dxm1-open` 3.2.2 and loads `dxrt_driver`. It
-first removes any older `dxm1-open` or `dxrt-driver-dkms` (DEEPX's own
-package) DKMS entry along with its `/usr/src` tree. When `fuser` is installed,
-it exits without changes if a process holds `/dev/dxrt*` or `/dev/dx_dma*`.
-`--status` needs no root and prints the kernel, the DKMS entry, the loaded
-modules and the device nodes.
-
-On a host without network access, point `DX_SOURCE` at a v2.7.0 checkout:
+Smoke test without root, a card or kernel headers. It copies the upstream
+tree and applies the nine patches in `driver/patches/` with
+`git apply --check --whitespace=error-all`, stopping at the first failure:
 
 ```sh
-sudo env DX_SOURCE=/path/to/dx_rt_npu_linux_driver ./install.sh
+out=$(mktemp -d) && bash driver/prepare.sh "$out" && grep '^PACKAGE_VERSION' "$out/dkms.conf"
 ```
 
-For a Thunderbolt or USB4 enclosure, follow
-[thunderbolt-linux/README.md](thunderbolt-linux/README.md) instead.
+Expected output: `PACKAGE_VERSION="3.2.2"`.
 
-### Device permissions
+Module build. It needs the headers for the running kernel, but no root and
+no card:
+
+```sh
+out=$(mktemp -d) && bash driver/build.sh "$out" && (cd "$out" && ls *.ko)
+```
+
+Expected output: `dx_dma.ko` and `dxrt_driver.ko`, one per line. To build
+for another installed kernel, pass its release as the second argument:
+`bash driver/build.sh "$(mktemp -d)" KERNEL_RELEASE`. `make build OUT=DIR`
+empties `DIR` and runs the same build.
+
+Install and check (needs root and the device). If `fuser` prints a PID, stop
+that client first; without `sudo` it misses other users' processes.
+
+```sh
+sudo fuser /dev/dxrt* /dev/dx_dma*
+sudo env DX_SOURCE="$DX_SOURCE" ./install.sh
+./install.sh --status   # module: dx_dma loaded, module: dxrt_driver loaded, then the /dev/dxrt* nodes
+dx_open_rt --info       # from dx-open-runtime; firmware and device memory, e.g. fw=2.7.6
+dx_open_rt --caps       # execution ABI and limits
+dx_open_rt --dma-test   # 4 MiB bit-exact write_GB/s=... read_GB/s=...
+```
+
+Run the `dx_open_rt` checks only while nothing else uses the card. For a
+Thunderbolt or USB4 enclosure, use `./install.sh --thunderbolt` and follow
+[thunderbolt-linux/README.md](thunderbolt-linux/README.md). Users other than
+root need the [udev rule](#device-permissions). `install.sh` exits 1 when it
+needs root or finds an active client and 2 on an unknown option. `--status`
+needs no root and exits 0 with or without a card.
+
+Common failures:
+
+- `Run as root (sudo ./install.sh ...).` → run `sudo env DX_SOURCE="$DX_SOURCE" ./install.sh`.
+- `Install kernel headers for <release>` (install) or `Kernel configuration is invalid.` (build) → `sudo apt install "linux-headers-$(uname -r)"`.
+- `Active client holds /dev/dxrt0. Close all DX-M1 clients first.` → stop the PID from `sudo fuser /dev/dxrt0` and rerun.
+- `Expected <DX_SOURCE>/modules/rt/dxrt_drv.c (DEEPX-AI/dx_rt_npu_linux_driver v2.7.0).` → point `DX_SOURCE` at a `v2.7.0` checkout.
+- `Build directory must be empty` → pass a new `mktemp -d` directory.
+- `EIO` on every client after a firmware timeout → [recover the card](#recover-from-eio); do not reload `dxrt_driver`.
+
+Outputs:
+
+- `driver/prepare.sh OUT` writes the patched `modules/` tree, `dkms.conf` and `release.ver` to `OUT`.
+- `driver/build.sh OUT` adds `OUT/dx_dma.ko` and `OUT/dxrt_driver.ko`.
+- `install.sh` puts the DKMS source in `/usr/src/dxm1-open-3.2.2` and the modules under `/lib/modules/$(uname -r)/updates/dkms/` (it prints their paths at the end). DKMS keeps its build log in `/var/lib/dkms/dxm1-open/3.2.2/build/make.log`. The device nodes are `/dev/dxrt*` and `/dev/dx_dma*`.
+- Without `DX_SOURCE` or DEEPX's `/usr/src/dxrt-driver-dkms-2.7.0-2` tree, the scripts clone upstream into `/tmp/dx-upstream-v270.*` and delete it on exit.
+
+### Slow start (for humans)
+
+This repository patches DEEPX's v2.7.0 driver and installs it with DKMS, so
+the modules are rebuilt when the kernel is upgraded. You need the card,
+Linux 6.12 or newer and headers for the running kernel.
+
+1. `sudo apt install dkms git build-essential "linux-headers-$(uname -r)" kmod psmisc` installs the build tools.
+2. Stop every program that uses the card, then run `sudo ./install.sh` in a clone. It fetches upstream v2.7.0, applies the patches, removes any older `dxm1-open` or DEEPX `dxrt-driver-dkms` entry with its `/usr/src` tree, and loads the driver.
+3. `./install.sh --status` shows the kernel, the DKMS entry, the loaded modules and the device nodes.
+4. Add the [udev rule](#device-permissions) below if normal users will open the card, then read the firmware version with `dx_open_rt --info` from [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
+
+Enclosures: [thunderbolt-linux/README.md](thunderbolt-linux/README.md). Patches and build variables: [driver/README.md](driver/README.md).
+
+## Device permissions
 
 The device nodes are created with mode `0660` and owner `root`, so other users
 need a udev rule. This one gives the `dxnpu` group access:
@@ -84,34 +141,6 @@ sudo udevadm trigger --action=change --subsystem-match=dx_dma
 
 Log in again for the new group to apply.
 
-## Check the card
-
-With [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime) installed:
-
-```sh
-dx_open_rt --info
-dx_open_rt --caps
-dx_open_rt --dma-test
-```
-
-`--info` prints the firmware version and device memory, `--caps` prints the
-execution ABI and its limits, and `--dma-test` writes 4 MiB to the card and
-reads it back. Run them only while nothing else uses the card.
-
-## Build without installing
-
-This needs kernel headers but no root and no card. Like `install.sh`, it
-clones v2.7.0 with `git` unless `DX_SOURCE` is set:
-
-```sh
-make build OUT=/tmp/dxm1-open-build
-```
-
-It writes `dx_dma.ko` and `dxrt_driver.ko` to `OUT`. To build for another
-installed kernel, pass its release to `bash driver/build.sh OUT KERNEL_RELEASE`
-with an empty `OUT`. [driver/README.md](driver/README.md) lists the patches
-and build variables.
-
 ## Uninstall
 
 ```sh
@@ -129,26 +158,6 @@ sudo "$(command -v dx_open_rt)" --recover
 
 Don't reload `dxrt_driver` instead: that skips the DMA reset and firmware
 reboot. See [recovery and reset](docs/recovery-and-reset.md).
-
-## Quickstart for agents
-
-On Linux 6.12 or newer with kernel headers, `git` and network access (or
-`DX_SOURCE` set to a v2.7.0 checkout), this builds both modules without root
-or a card and runs the read-only status check:
-
-```sh
-out=$(mktemp -d)
-bash driver/build.sh "$out"
-test -s "$out/dx_dma.ko" && test -s "$out/dxrt_driver.ko"
-./install.sh --status
-```
-
-Each step exits 0 on success. `--status` also exits 0 when no card is present,
-and `test -c /dev/dxrt0` tells whether the first device node exists. Before
-`sudo ./install.sh` on a live host, run `sudo fuser /dev/dxrt* /dev/dx_dma*`
-and stop if it prints a PID (without `sudo`, `fuser` misses other users'
-processes). `install.sh` exits 1 when it needs root or finds an
-active client, and 2 on an unknown option.
 
 ## ABI versions
 
