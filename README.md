@@ -8,7 +8,7 @@
   </picture>
 </p>
 
-<h1 align="center">dx-open-driver</h1>
+<h1 align="center">dx-open-driver: Linux driver for the DEEPX DX-M1 NPU</h1>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--2.0--only-555555" alt="GPL-2.0-only license"></a>
