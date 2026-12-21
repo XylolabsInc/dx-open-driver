@@ -25,7 +25,7 @@ if command -v fuser >/dev/null 2>&1; then
 fi
 
 # Stage patched sources before removing any previous /usr/src/dxrt-driver-dkms-* tree.
-stage=$(mktemp -d /tmp/dxm1-open-dkms.XXXXXXXX)
+stage=$(mktemp -d "${TMPDIR:-/tmp}/dxm1-open-dkms.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 bash "$here/prepare.sh" "$stage"
 

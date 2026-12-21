@@ -24,7 +24,7 @@ elif [[ $auto_fetch != "0" ]]; then
         echo "Missing git to fetch upstream $upstream_url ($upstream_tag). Set DX_SOURCE=/path/to/dx_rt_npu_linux_driver." >&2
         exit 1
     }
-    tmp_src=$(mktemp -d /tmp/dx-upstream-v270.XXXXXXXX)
+    tmp_src=$(mktemp -d "${TMPDIR:-/tmp}/dx-upstream-v270.XXXXXXXX")
     echo "Fetching upstream dx_rt_npu_linux_driver ($upstream_tag)..." >&2
     git clone --depth 1 --branch "$upstream_tag" "$upstream_url" "$tmp_src" >/dev/null
     src=$tmp_src
