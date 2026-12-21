@@ -27,7 +27,7 @@ Links: [changes-from-upstream.md](changes-from-upstream.md), [3.1.0 fault-test c
 
 ## Reproduce the checks
 
-Build without installing via [driver/README.md](../driver/README.md#build-without-installing). Record kernel release, DKMS version, `--info` firmware, capabilities, and graph files on a reserved, idle DX-M1 ([runtime probe docs](https://github.com/XylolabsInc/dx-open-runtime/blob/main/tools/README.md#dx-m1-dispatch-benchmark)).
+Build without installing as in the [README](../README.md#build-without-installing). Record kernel release, DKMS version, `--info` firmware, capabilities, and graph files on a reserved, idle DX-M1 ([runtime probe docs](https://github.com/XylolabsInc/dx-open-runtime/blob/main/tools/README.md#dx-m1-dispatch-benchmark)).
 
 | Probe | Pass condition |
 | --- | --- |
