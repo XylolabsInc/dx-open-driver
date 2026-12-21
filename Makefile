@@ -3,7 +3,7 @@
 
 OUT ?= /tmp/dxm1-open-build
 
-.PHONY: help build install install-thunderbolt status uninstall
+.PHONY: help build install install-thunderbolt status test uninstall
 
 help:
 	@echo "dx-open-driver targets:"
@@ -11,6 +11,7 @@ help:
 	@echo "  make install-thunderbolt  Install DKMS driver and Thunderbolt/USB4 udev rules"
 	@echo "  make build                Build dx_dma.ko and dxrt_driver.ko into OUT=$(OUT)"
 	@echo "  make status               Print DKMS, module, and /dev/dxrt* status"
+	@echo "  make test                 Check install.sh --status against stub dkms commands"
 	@echo "  make uninstall            Unload modules and remove dxm1-open DKMS registration"
 
 build:
@@ -25,6 +26,9 @@ install-thunderbolt:
 
 status:
 	bash ./install.sh --status
+
+test:
+	bash tests/install-status.sh
 
 uninstall:
 	sudo bash ./install.sh --uninstall
