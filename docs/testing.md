@@ -13,7 +13,7 @@
 | 0004 | 3.2.0 builds on Linux `7.0.0-48-generic`; offline UBSan harness (reordering, bad/dup waits, refill, close drain, chains, SG fallback/quarantine) and emulated endpoint (ENOMEM, byte parity). |
 | 0005 to 0009 | Clean nine-patch apply on v2.7.0; static review of ABI 3/4 caps, opt-in/bounded SG, error retirement and lock release, reset ordering, failed status reads, ACK cleanup. Live repeat-fault/reclaim open. |
 
-Links: [changes-from-upstream.md](changes-from-upstream.md), [3.1.0 fault-test commit](https://github.com/XylolabsInc/dx-open-driver/commit/1a56eaa).
+Links: [changes-from-upstream.md](changes-from-upstream.md), [3.1.0 patch from the fault test, in v0.1.0](https://github.com/XylolabsInc/dx-open-driver/blob/v0.1.0/driver/patches/0003-dxm1-dispatch-latency.patch).
 
 ## Dispatch latency
 
