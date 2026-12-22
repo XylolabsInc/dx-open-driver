@@ -3,7 +3,7 @@
 
 OUT ?= /tmp/dxm1-open-build
 
-.PHONY: help build install install-thunderbolt status test uninstall
+.PHONY: help build install install-thunderbolt status test test-driver uninstall
 
 help:
 	@echo "dx-open-driver targets:"
@@ -12,6 +12,7 @@ help:
 	@echo "  make build                Build dx_dma.ko and dxrt_driver.ko into OUT=$(OUT)"
 	@echo "  make status               Print DKMS, module, and /dev/dxrt* status"
 	@echo "  make test                 Check install.sh --status against stub dkms commands"
+	@echo "  make test-driver          Run driver regressions with kernel and PCI stubs"
 	@echo "  make uninstall            Unload modules and remove dxm1-open DKMS registration"
 
 build:
@@ -29,6 +30,9 @@ status:
 
 test:
 	bash tests/install-status.sh
+
+test-driver:
+	DX_SOURCE="$(DX_SOURCE)" CC="$(CC)" python3 tests/driver-regressions.py
 
 uninstall:
 	sudo bash ./install.sh --uninstall

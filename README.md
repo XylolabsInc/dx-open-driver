@@ -17,7 +17,7 @@
   <a href="docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-Linux kernel driver for the DEEPX DX-M1, packaged for DKMS as `dxm1-open` 3.2.2.
+Linux kernel driver for the DEEPX DX-M1, packaged for DKMS as `dxm1-open` 3.2.3.
 It patches DEEPX's public [dx_rt_npu_linux_driver v2.7.0](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.0)
 and builds the `dx_dma` and `dxrt_driver` modules. DEEPX's `libdxrt.so` keeps
 working, and [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime)
@@ -189,7 +189,7 @@ reboot. See [recovery and reset](docs/recovery-and-reset.md).
 | --- | --- | --- |
 | 3.0.0 | 3 (`EXEC_SYNC`, `EXEC_BATCH`) | Synchronous |
 | 3.1.0 | 3 (lower dispatch latency) | Synchronous |
-| 3.2.2 | 3 + ABI 4 (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) | Synchronous `Session` by default; opt-in `--async-reap`, `Session::run_chain`, and `dx_uapi` probes |
+| 3.2.2–3.2.3 | 3 + ABI 4 (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) | Synchronous `Session` by default, with opt-in `--async-reap`, `Session::run_chain`, and `dx_uapi` probes |
 
 ## Documentation
 

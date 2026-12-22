@@ -6,7 +6,7 @@ set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 kernel=$(uname -r)
 name=dxm1-open
-version=3.2.2
+version=3.2.3
 src=/usr/src/$name-$version
 
 test "$EUID" = 0 || { echo "Run as root" >&2; exit 1; }

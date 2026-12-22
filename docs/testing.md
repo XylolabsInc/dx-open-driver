@@ -15,6 +15,14 @@
 
 Links: [changes-from-upstream.md](changes-from-upstream.md), [3.1.0 patch from the fault test, in v0.1.0](https://github.com/XylolabsInc/dx-open-driver/blob/v0.1.0/driver/patches/0003-dxm1-dispatch-latency.patch).
 
+## Hardware-free driver checks
+
+Run `make test-driver DX_SOURCE=/path/to/dx_rt_npu_linux_driver` with Python 3
+and a C compiler. The test stages the full patch series and compiles the driver
+functions under test with PCI, DMA, and kernel stubs. It checks remove and DMA
+drain order, file lifetime, runtime PM, repeat and failed recovery, upstream
+link status, the V3 high queue, and BAR mapping errors.
+
 ## Dispatch latency
 
 3.1.0 measurements on AMD Ryzen 5 9600X (6C/12T), AMD B850, 64 GB (2x32 GB) DDR5-5200, 2 TB NVMe SSD (PCIe 5.0 x4, 32 GT/s), Ubuntu 26.04.1 LTS (Linux 7.0.0-48-generic), DEEPX DX-M1 (4 GB, PCIe 3.0 x4, 8 GT/s), firmware 2.7.6, byte-identical outputs. Per call: 8 LFM3-1.7B layer graphs, 300 calls each, 100 µs gap, wall minus firmware time, median of 3 alternating rounds. Decode: 128-token prompt, 128 greedy tokens, MTP off, 3 alternating pairs.

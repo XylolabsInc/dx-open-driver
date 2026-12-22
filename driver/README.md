@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only
      Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
-# `dxm1-open` 3.2.2 patches and build
+# `dxm1-open` 3.2.3 patches and build
 
 To install the driver, follow the [repository README](../README.md#quickstart-for-agents).
 This page describes what the scripts here do.
@@ -18,6 +18,7 @@ Rationale and measurements: [docs/changes-from-upstream.md](../docs/changes-from
 - `0004`: [4 MiB window, polled SG, async execution, and chains](patches/0004-dxm1-v32-window-async-pdma.patch)
 - `0005` / `0006`: [ABI 3 1 MiB mapping cap](patches/0005-dxm1-v32-abi3-cap-sg-blocks.patch) and [opt-in polled SG](patches/0006-dxm1-v32-sg-opt-in.patch)
 - `0007` to `0009`: [no device fence on late/mismatched replies](patches/0007-dxm1-v32-no-lockout.patch), [abandoned DMA reclaim](patches/0008-dxm1-v32-free-held-dma.patch), and [reclaim hardening](patches/0009-dxm1-v32-reclaim-hardening.patch)
+- `0010`: [V3 high-priority queue offset, reset failure handling, and Linux 7.3 build compatibility](patches/0010-dxm1-fix-high-queue-and-reset.patch)
 
 ## Scripts
 
@@ -25,7 +26,7 @@ Rationale and measurements: [docs/changes-from-upstream.md](../docs/changes-from
 | --- | --- |
 | `prepare.sh OUT` | Copies the upstream `modules/` tree into an empty `OUT` and applies every patch with `git apply --whitespace=error-all` |
 | `build.sh OUT [KERNEL_RELEASE]` | Runs `prepare.sh`, builds against `/lib/modules/KERNEL_RELEASE/build` (default: running kernel) and copies `dx_dma.ko` and `dxrt_driver.ko` into `OUT` |
-| `install.sh` | Run as root through the top-level `install.sh`. Stages the patched tree in `/usr/src/dxm1-open-3.2.2`, removes older `dxrt-driver-dkms` and `dxm1-open` DKMS entries, then runs `dkms add`, `build` and `install` and loads `dxrt_driver` |
+| `install.sh` | Run as root through the top-level `install.sh`. Stages the patched tree in `/usr/src/dxm1-open-3.2.3`, removes older `dxrt-driver-dkms` and `dxm1-open` DKMS entries, then runs `dkms add`, `build` and `install` and loads `dxrt_driver` |
 
 `prepare.sh` finds the upstream source in this order:
 
