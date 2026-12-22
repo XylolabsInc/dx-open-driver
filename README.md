@@ -23,6 +23,28 @@ and builds the `dx_dma` and `dxrt_driver` modules. DEEPX's `libdxrt.so` keeps
 working, and [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime)
 uses the extra execution ioctls.
 
+## How to start with agents
+
+Start Claude Code, Codex, Gemini CLI or another coding agent in an empty folder and paste this:
+
+```text
+Set up https://github.com/XylolabsInc/dx-open-driver for me.
+1. Read its README.md and AGENTS.md, then follow "Quickstart (for agents)" in the README.
+2. Run the prerequisite checks and tell me what is missing before you install anything.
+3. Follow the quickstart with the release it names: apply the patches to a fresh copy of the upstream driver without installing anything.
+4. Run the smoke test. It should end with:
+   PACKAGE_VERSION="3.2.2"
+5. Show me the real output, say whether it matches, and list what you installed and where.
+Ask me before you use sudo, install or load a driver, or open a card.
+```
+
+Then ask for what you need, for example:
+
+- "Build the two modules for my running kernel and show me where they are."
+- "Install the driver, then read the firmware version of my card."
+
+Installing needs root, a DX-M1 and every program that uses the card stopped. The agent asks before it does any of that. [AGENTS.md](AGENTS.md) has the build, test and safety rules for working on the code.
+
 ## Quickstart (for agents)
 
 Check the host first. On a ready host each command prints what its comment
