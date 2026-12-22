@@ -58,7 +58,7 @@ test -d "/lib/modules/$(uname -r)/build" && echo headers-ok || echo "no kernel h
 for c in dkms git make gcc modprobe fuser lspci; do command -v "$c" >/dev/null || echo "missing $c"; done  # no output
 df -Pk . | awk 'NR==2 {print ($4 >= 1048576) ? "disk-ok" : "need 1 GiB"}'                          # disk-ok
 dkms status | grep -E '^(dxm1-open|dxrt-driver-dkms)'  # no output, or an older entry that install.sh replaces
-lspci -d 1ff4:0100                            # needs the device: one line per DX-M1 card
+lspci -d 1ff4:                                # needs the device: one line per DX-M1 card
 ```
 
 On Ubuntu, `sudo apt install dkms git build-essential "linux-headers-$(uname -r)" kmod psmisc pciutils`
