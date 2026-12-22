@@ -8,7 +8,7 @@ Guide for automated agents working in `dx-open-driver`.
 ## Repository map
 
 - `install.sh`, `Makefile`: top-level one-command installer, status, build, and uninstall entry points.
-- `driver/prepare.sh`, `driver/build.sh`, `driver/install.sh`, `driver/dkms.conf`: upstream `v2.7.0` patch staging (`DX_SOURCE` or automatic fetch), module build, and DKMS install.
+- `driver/prepare.sh`, `driver/build.sh`, `driver/install.sh`, `driver/dkms.conf`: upstream `v2.7.1` patch staging (`DX_SOURCE` or automatic fetch), module build, and DKMS install.
 - `driver/patches/`: ordered patch series applied with `git apply --whitespace=error-all`.
 - `thunderbolt-linux/`: udev rules and hotplug verification scripts for Thunderbolt/USB4 enclosures.
 - `docs/`: [interfaces.md](docs/interfaces.md), [dma-and-memory.md](docs/dma-and-memory.md), [recovery-and-reset.md](docs/recovery-and-reset.md), [testing.md](docs/testing.md).

@@ -19,6 +19,8 @@ dx_open_rt --caps
 
 `--recover` checks for other open fds, which depends on process visibility and can race a new open, so stop services first. Do not clear a fence by reloading `dxrt_driver` alone (skips DMA reset and firmware reboot).
 
+Set `fw_reboot_ready_timeout_ms` for firmware reboot waits after `--recover`, firmware update, or CPU reset. It defaults to 30,000 ms. Use that parameter when a test or flash script needs a longer reboot wait. `dlmsg_ready_timeout_ms` still sets the general mailbox readiness wait. Unloading `dxrt_driver` waits for running work and can take 30 seconds with the default reboot timeout.
+
 ## Held memory
 
 After a failed polled-DMA stop, the driver stamps a reset sequence and retains the window or quarantined registration. Reclaim runs only after a reset starting later than that sequence confirms all channels idle (all-ones status never counts as idle) or resets the endpoint, or on PCI remove once quiesced. A transfer interrupted by the current reset waits for the next reset ([patch 0008](../driver/patches/0008-dxm1-v32-free-held-dma.patch), [patch 0009](../driver/patches/0009-dxm1-v32-reclaim-hardening.patch)).

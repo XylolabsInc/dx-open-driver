@@ -3,7 +3,7 @@
 
 # Driver interfaces
 
-Character device: `/dev/dxrtN`. Legacy `DXRT_IOCTL_MESSAGE` (`0x40184400`) carries `IDENTIFY`, `SCHEDULE`, transfers, buffer registration, request submit/read, and `RECOVERY` ([upstream `dxrt_drv.h`](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/blob/v2.7.0/modules/include/dxrt_drv.h), [patch 0002](../driver/patches/0002-dxm1-exec.patch)). Fast ioctls share the same fd.
+Character device: `/dev/dxrtN`. Legacy `DXRT_IOCTL_MESSAGE` (`0x40184400`) carries `IDENTIFY`, `SCHEDULE`, transfers, buffer registration, request submit/read, and `RECOVERY` ([upstream `dxrt_drv.h`](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/blob/v2.7.1/modules/include/dxrt_drv.h), [patch 0002](../driver/patches/0002-dxm1-exec.patch)). Fast ioctls share the same fd.
 
 ## Execution ABI
 
@@ -28,9 +28,11 @@ Chains inspect every plan before DMA: the producer sets `SKIP_OUT`, the consumer
 
 ## Sysfs
 
-[verify-thunderbolt-hotplug.sh](../thunderbolt-linux/verify-thunderbolt-hotplug.sh) reads PCI binding and `/sys/bus/pci/devices/<BDF>/` (`resource`, `msi_irqs`, `current_link_speed`, `current_link_width`, `power/control`, `power/runtime_status`, `d3cold_allowed`), and waits for `ready` in `/sys/class/dxrt/dxrtN/recovery/link_state`. That group also exposes read-only `recovery_count`, `recovery_fail_count`, `last_recovery_jiffies`, `last_recovery_reason`, and `config` ([upstream recovery attributes](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/blob/v2.7.0/modules/rt/dxrt_drv_recovery.c#L765)). udev assigns group `dxnpu`, mode `0660` ([enclosure setup](../thunderbolt-linux/README.md)).
+[verify-thunderbolt-hotplug.sh](../thunderbolt-linux/verify-thunderbolt-hotplug.sh) reads PCI binding and `/sys/bus/pci/devices/<BDF>/` (`resource`, `msi_irqs`, `current_link_speed`, `current_link_width`, `power/control`, `power/runtime_status`, `d3cold_allowed`), and waits for `ready` in `/sys/class/dxrt/dxrtN/recovery/link_state`. That group also exposes read-only `recovery_count`, `recovery_fail_count`, `last_recovery_jiffies`, `last_recovery_reason`, and `config` ([upstream recovery attributes](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/blob/v2.7.1/modules/rt/dxrt_drv_recovery.c#L923)). udev assigns group `dxnpu`, mode `0660` ([enclosure setup](../thunderbolt-linux/README.md)).
 
 ## Module parameters
+
+`queue_proto=1` selects V1 by default, `2` forces V2, and `0` selects by firmware capability on the first request or fast mapping attempt. Auto keeps one choice for all cards until the module is unloaded. Read `queue/protocol` in the device directory for the selected protocol. Fast mmap and fast ioctls return `EOPNOTSUPP` with V2. When reloading with a different `queue_proto`, run `--recover` to reboot the firmware before sending requests with the new protocol.
 
 Under `/sys/module/<module>/parameters/` (module-wide; keep defaults during benchmarks; [patch 0003](../driver/patches/0003-dxm1-dispatch-latency.patch), [patch 0006](../driver/patches/0006-dxm1-v32-sg-opt-in.patch)):
 
@@ -42,5 +44,5 @@ Under `/sys/module/<module>/parameters/` (module-wide; keep defaults during benc
 | `dxrt_driver.fast_qos_us` | `-1` | CPU wake-latency constraint while fast window is mapped |
 | `dxrt_driver.fast_trace` | `0` | Write phase timestamps at byte 2,048 of results page (header in patch 0003) |
 | `dx_dma.fast_sg_max_blocks` | `32` | Max polled SG blocks (clamped to 1,024; `0` disables) |
-| `dx_dma.dx_reg_max_pinned_mb` | `1024` | System-wide pinned-memory cap in MiB (plus per-owner and `RLIMIT_MEMLOCK`; [upstream registry](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/blob/v2.7.0/modules/pci_deepx/dx_buf_registry.c#L70)) |
+| `dx_dma.dx_reg_max_pinned_mb` | `1024` | System-wide pinned-memory cap in MiB (plus per-owner and `RLIMIT_MEMLOCK`; [upstream registry](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/blob/v2.7.1/modules/pci_deepx/dx_buf_registry.c#L70)) |
 | `dxrt_driver.fast_fault`, `dx_dma.fast_dma_fault` | `0` | One-shot fault hooks for test hardware ([testing.md](testing.md)) |

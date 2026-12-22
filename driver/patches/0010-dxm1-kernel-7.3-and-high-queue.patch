@@ -7,10 +7,10 @@ Use strscpy() for the IRQ name and initialize the high-queue address
 from the public V3 message-RAM layout.
 
 diff --git a/modules/pci_deepx/dw-edma-core.c b/modules/pci_deepx/dw-edma-core.c
-index bc99486..f4344b3 100644
+index f472ff0..1b7555f 100644
 --- a/modules/pci_deepx/dw-edma-core.c
 +++ b/modules/pci_deepx/dw-edma-core.c
-@@ -431,9 +431,9 @@ static void dx_user_irq_init(struct dw_edma *dw)
+@@ -435,9 +435,9 @@ static void dx_user_irq_init(struct dw_edma *dw)
  			dw->irq[0].user_irqs[i].user_idx = i; /* 0 based */
  			if (dw->user_irq_vec_table[i].handler) {
  				event_id = dw->user_irq_vec_table[i].event_id;
@@ -23,6 +23,7 @@ index bc99486..f4344b3 100644
  			dw->irq[0].user_irqs[i].dw = dw;
  		}
 diff --git a/modules/pci_deepx/dx_message.c b/modules/pci_deepx/dx_message.c
+index ccbe23f..5b7cadc 100644
 --- a/modules/pci_deepx/dx_message.c
 +++ b/modules/pci_deepx/dx_message.c
 @@ -781,6 +781,7 @@ static int dx_pcie_set_message_ram_offs(struct dw_edma *dw)
@@ -33,3 +34,20 @@ diff --git a/modules/pci_deepx/dx_message.c b/modules/pci_deepx/dx_message.c
  		ep_ram_info.resp0_offs	= ep_ram_info.base_offs + MSGRAM_RESPONSE0_OFFSET_V3;
  		ep_ram_info.resp1_offs	= ep_ram_info.base_offs + MSGRAM_RESPONSE1_OFFSET_V3;
  		ep_ram_info.resp2_offs	= ep_ram_info.base_offs + MSGRAM_RESPONSE2_OFFSET_V3;
+diff --git a/modules/pci_deepx/include/dmaengine.h b/modules/pci_deepx/include/dmaengine.h
+index e67230c..bc279cc 100644
+--- a/modules/pci_deepx/include/dmaengine.h
++++ b/modules/pci_deepx/include/dmaengine.h
+@@ -16,6 +16,12 @@
+ #include <linux/dmaengine.h>
+ #include <linux/version.h>
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
++/* Linux 7.4 moved these exported DMAengine declarations to drivers/dma/dmaengine.h. */
++int dma_async_device_register(struct dma_device *device);
++void dma_async_device_unregister(struct dma_device *device);
++#endif
++
+ #if (LINUX_VERSION_CODE < KERNEL_VERSION(4, 6, 0))
+ /*
+  * The callback_result infrastructure (enum dmaengine_tx_result,

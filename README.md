@@ -17,8 +17,8 @@
   <a href="docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-Linux kernel driver for the DEEPX DX-M1, packaged for DKMS as `dxm1-open` 3.2.3.
-It patches DEEPX's public [dx_rt_npu_linux_driver v2.7.0](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.0)
+Linux kernel driver for the DEEPX DX-M1, packaged for DKMS as `dxm1-open` 3.3.0.
+It patches DEEPX's public [dx_rt_npu_linux_driver v2.7.1](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.1)
 and builds the `dx_dma` and `dxrt_driver` modules. DEEPX's `libdxrt.so` keeps
 working, and [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime)
 uses the extra execution ioctls.
@@ -29,11 +29,11 @@ Start Claude Code, Codex, Antigravity or another coding agent in an empty folder
 
 ```text
 Set up https://github.com/XylolabsInc/dx-open-driver for me.
-1. Read its README.md and AGENTS.md on GitHub first; the quickstart clones the repository itself.
+1. Read its README.md and AGENTS.md on GitHub first, then clone the same branch.
 2. Run the prerequisite checks and tell me what is missing before you install anything.
-3. Follow "Quickstart (for agents)" in the README with the release it names: apply the patches to a fresh copy of the upstream driver without installing anything.
+3. Follow "Quickstart (for agents)" in the README to apply the patches to a fresh copy of the upstream driver without installing anything.
 4. Run the smoke test. It should end with:
-   PACKAGE_VERSION="3.2.3"
+   PACKAGE_VERSION="3.3.0"
 5. Show me the real output, say whether it matches, and list what you installed and where.
 Ask me before you use sudo, install or load a driver, or open a card.
 ```
@@ -62,17 +62,15 @@ lspci -d 1ff4:0100                            # needs the device: one line per D
 ```
 
 On Ubuntu, `sudo apt install dkms git build-essential "linux-headers-$(uname -r)" kmod psmisc pciutils`
-installs the missing tools. We test with card firmware 2.7.6 and 2.8.1; read it after
-the install below.
+installs the missing tools. Earlier releases were tested with card firmware 2.7.6 and 2.8.1.
+Read the firmware version after the install below.
 
-Clone the `v0.1.2` release and DEEPX's upstream driver at its pinned
-`v2.7.0` tag:
+From the dx-open-driver checkout containing this README, clone DEEPX's pinned
+`v2.7.1` source.
 
 ```sh
-git clone --depth 1 --branch v2.7.0 https://github.com/DEEPX-AI/dx_rt_npu_linux_driver.git
-export DX_SOURCE="$PWD/dx_rt_npu_linux_driver"
-git clone --branch v0.1.2 --depth 1 https://github.com/XylolabsInc/dx-open-driver.git
-cd dx-open-driver
+git clone --depth 1 --branch v2.7.1 https://github.com/DEEPX-AI/dx_rt_npu_linux_driver.git ../dx_rt_npu_linux_driver
+export DX_SOURCE="$(cd ../dx_rt_npu_linux_driver && pwd)"
 ```
 
 Smoke test without root, a card or kernel headers. It copies the upstream
@@ -83,7 +81,7 @@ tree and applies the ten patches in `driver/patches/` with
 out=$(mktemp -d) && bash driver/prepare.sh "$out" && grep '^PACKAGE_VERSION' "$out/dkms.conf"
 ```
 
-Expected output: `PACKAGE_VERSION="3.2.3"`. The patched tree is in the folder
+Expected output: `PACKAGE_VERSION="3.3.0"`. The patched tree is in the folder
 `echo "$out"` prints; delete it when you are done.
 
 Module build. It needs the headers for the running kernel, but no root and
@@ -122,25 +120,25 @@ Common failures:
 - `Run as root (sudo ./install.sh ...).` → run `sudo env DX_SOURCE="$DX_SOURCE" ./install.sh`.
 - `Install kernel headers for <release>` (install) or `Kernel configuration is invalid.` (build) → `sudo apt install "linux-headers-$(uname -r)"`.
 - `Active client holds /dev/dxrt0. Close all DX-M1 clients first.` → stop the PID from `sudo fuser /dev/dxrt0` and rerun.
-- `Expected <DX_SOURCE>/modules/rt/dxrt_drv.c (DEEPX-AI/dx_rt_npu_linux_driver v2.7.0).` → point `DX_SOURCE` at a `v2.7.0` checkout.
+- `Expected <DX_SOURCE>/modules/rt/dxrt_drv.c (DEEPX-AI/dx_rt_npu_linux_driver v2.7.1).` → point `DX_SOURCE` at a `v2.7.1` checkout.
 - `Build directory must be empty` → pass a new `mktemp -d` directory.
 - `EIO` on every client after a firmware timeout → [recover the card](#recover-from-eio); do not reload `dxrt_driver`.
 
 Outputs:
 
-- `driver/prepare.sh OUT` writes the patched `modules/` tree, `dkms.conf` and `release.ver` to `OUT`.
+- `driver/prepare.sh OUT` writes the patched `modules/` tree, `dkms.conf` and both module version files to `OUT`.
 - `driver/build.sh OUT` adds `OUT/dx_dma.ko` and `OUT/dxrt_driver.ko`.
-- `install.sh` puts the DKMS source in `/usr/src/dxm1-open-3.2.3` and the modules under `/lib/modules/$(uname -r)/updates/dkms/` (it prints their paths at the end). DKMS keeps its build log in `/var/lib/dkms/dxm1-open/3.2.3/build/make.log`. The device nodes are `/dev/dxrt*` and `/dev/dx_dma*`.
-- Without `DX_SOURCE` or DEEPX's `/usr/src/dxrt-driver-dkms-2.7.0-2` tree, the scripts clone upstream into `${TMPDIR:-/tmp}/dx-upstream-v270.*` and delete it on exit.
+- `install.sh` puts the DKMS source in `/usr/src/dxm1-open-3.3.0` and the modules under `/lib/modules/$(uname -r)/updates/dkms/` (it prints their paths at the end). DKMS keeps its build log in `/var/lib/dkms/dxm1-open/3.3.0/build/make.log`. The device nodes are `/dev/dxrt*` and `/dev/dx_dma*`.
+- Without `DX_SOURCE` or DEEPX's `/usr/src/dxrt-driver-dkms-2.7.1-2` tree, the scripts clone upstream into `${TMPDIR:-/tmp}/dx-upstream-v271.*` and delete it on exit.
 
 ### Slow start (for humans)
 
-This repository patches DEEPX's v2.7.0 driver and installs it with DKMS, so
+This repository patches DEEPX's v2.7.1 driver and installs it with DKMS, so
 the modules are rebuilt when the kernel is upgraded. You need the card,
 Linux 6.12 or newer and headers for the running kernel.
 
 1. `sudo apt install dkms git build-essential "linux-headers-$(uname -r)" kmod psmisc pciutils` installs the build tools.
-2. Stop every program that uses the card, then run `sudo ./install.sh` in a clone. It fetches upstream v2.7.0, applies the patches, removes any older `dxm1-open` or DEEPX `dxrt-driver-dkms` entry with its `/usr/src` tree, and loads the driver.
+2. Stop every program that uses the card, then run `sudo ./install.sh` in a clone. It fetches upstream v2.7.1, applies the patches, removes any older `dxm1-open` or DEEPX `dxrt-driver-dkms` entry with its `/usr/src` tree, and loads the driver.
 3. `./install.sh --status` shows the kernel, the DKMS entry, the loaded modules and the device nodes.
 4. Add the [udev rule](#device-permissions) below if normal users will open the card, then read the firmware version with `dx_open_rt --info` from [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
 
@@ -189,7 +187,7 @@ reboot. See [recovery and reset](docs/recovery-and-reset.md).
 | --- | --- | --- |
 | 3.0.0 | 3 (`EXEC_SYNC`, `EXEC_BATCH`) | Synchronous |
 | 3.1.0 | 3 (lower dispatch latency) | Synchronous |
-| 3.2.2, 3.2.3 | 3 + ABI 4 (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) | Synchronous `Session` by default; opt-in `--async-reap`, `Session::run_chain`, and `dx_uapi` probes |
+| 3.2.2, 3.2.3, 3.3.0 | 3 + ABI 4 (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) | Synchronous `Session` by default; opt-in `--async-reap`, `Session::run_chain`, and `dx_uapi` probes |
 
 ## Documentation
 
