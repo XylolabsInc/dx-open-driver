@@ -86,11 +86,20 @@ static void probe_publish(struct dw_edma *dw)
     yield from functions(rt / "dxrt_drv_cdev.c", "dxrt_dev_open")
 
 
+def check_removed_kernel_calls(modules):
+    """Linux 7.3 has no strncpy, so a module that calls it does not build there."""
+    for path in sorted(modules.rglob("*.[ch]")):
+        for number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+            if re.search(r"\bstrncpy\s*\(", line):
+                raise ValueError(f"{path.relative_to(modules)}:{number}: strncpy does not exist on Linux 7.3")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="dx-driver-regressions-") as tmp:
         out = Path(tmp)
         staged = out / "staged"
         subprocess.run(["bash", ROOT / "driver/prepare.sh", staged], check=True)
+        check_removed_kernel_calls(staged / "modules")
         (out / "driver-under-test.h").write_text("\n\n".join(driver_code(staged / "modules")))
         executable = out / "driver-regressions"
         compiler = shlex.split(os.environ.get("CC") or "cc")
