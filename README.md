@@ -29,9 +29,9 @@ Start Claude Code, Codex, Gemini CLI or another coding agent in an empty folder 
 
 ```text
 Set up https://github.com/XylolabsInc/dx-open-driver for me.
-1. Read its README.md and AGENTS.md, then follow "Quickstart (for agents)" in the README.
+1. Read its README.md and AGENTS.md on GitHub first; the quickstart clones the repository itself.
 2. Run the prerequisite checks and tell me what is missing before you install anything.
-3. Follow the quickstart with the release it names: apply the patches to a fresh copy of the upstream driver without installing anything.
+3. Follow "Quickstart (for agents)" in the README with the release it names: apply the patches to a fresh copy of the upstream driver without installing anything.
 4. Run the smoke test. It should end with:
    PACKAGE_VERSION="3.2.2"
 5. Show me the real output, say whether it matches, and list what you installed and where.
@@ -43,24 +43,25 @@ Then ask for what you need, for example:
 - "Build the two modules for my running kernel and show me where they are."
 - "Install the driver, then read the firmware version of my card."
 
-Installing needs root, a DX-M1 and every program that uses the card stopped. The agent asks before it does any of that. [AGENTS.md](AGENTS.md) has the build, test and safety rules for working on the code.
+Installing needs root, a DX-M1 and every program that uses the card stopped. The agent asks before it does any of that. While cloning a release, git may warn that the tag "is not a commit"; that is harmless. [AGENTS.md](AGENTS.md) has the rules for working on the code.
 
 ## Quickstart (for agents)
 
 Check the host first. On a ready host each command prints what its comment
-says:
+says. The smoke test needs only `git` and Bash, and also runs on macOS. Building
+needs Linux, the headers and the tools; installing also needs the card.
 
 ```sh
 uname -sm                                     # Linux x86_64 (tested: Ubuntu 26.04.1, Linux 7.0.0-48-generic)
-uname -r | awk -F. '{print ($1 > 6 || ($1 == 6 && $2 >= 12)) ? "kernel-ok" : "need Linux 6.12+"}'  # kernel-ok
-test -d "/lib/modules/$(uname -r)/build" && echo headers-ok                                       # headers-ok
-for c in dkms git make gcc modprobe fuser; do command -v "$c" >/dev/null || echo "missing $c"; done  # no output
+uname -sr | awk '{split($2,v,"."); print ($1 == "Linux" && (v[1] > 6 || (v[1] == 6 && v[2] >= 12))) ? "kernel-ok" : "need Linux 6.12+"}'  # kernel-ok
+test -d "/lib/modules/$(uname -r)/build" && echo headers-ok || echo "no kernel headers"            # headers-ok
+for c in dkms git make gcc modprobe fuser lspci; do command -v "$c" >/dev/null || echo "missing $c"; done  # no output
 df -Pk . | awk 'NR==2 {print ($4 >= 1048576) ? "disk-ok" : "need 1 GiB"}'                          # disk-ok
 dkms status | grep -E '^(dxm1-open|dxrt-driver-dkms)'  # no output, or an older entry that install.sh replaces
 lspci -d 1ff4:0100                            # needs the device: one line per DX-M1 card
 ```
 
-On Ubuntu, `sudo apt install dkms git build-essential "linux-headers-$(uname -r)" kmod psmisc`
+On Ubuntu, `sudo apt install dkms git build-essential "linux-headers-$(uname -r)" kmod psmisc pciutils`
 installs the missing tools. We test with card firmware 2.7.6; read it after
 the install below.
 
@@ -82,7 +83,8 @@ tree and applies the nine patches in `driver/patches/` with
 out=$(mktemp -d) && bash driver/prepare.sh "$out" && grep '^PACKAGE_VERSION' "$out/dkms.conf"
 ```
 
-Expected output: `PACKAGE_VERSION="3.2.2"`.
+Expected output: `PACKAGE_VERSION="3.2.2"`. The patched tree is in the folder
+`echo "$out"` prints; delete it when you are done.
 
 Module build. It needs the headers for the running kernel, but no root and
 no card:
@@ -137,7 +139,7 @@ This repository patches DEEPX's v2.7.0 driver and installs it with DKMS, so
 the modules are rebuilt when the kernel is upgraded. You need the card,
 Linux 6.12 or newer and headers for the running kernel.
 
-1. `sudo apt install dkms git build-essential "linux-headers-$(uname -r)" kmod psmisc` installs the build tools.
+1. `sudo apt install dkms git build-essential "linux-headers-$(uname -r)" kmod psmisc pciutils` installs the build tools.
 2. Stop every program that uses the card, then run `sudo ./install.sh` in a clone. It fetches upstream v2.7.0, applies the patches, removes any older `dxm1-open` or DEEPX `dxrt-driver-dkms` entry with its `/usr/src` tree, and loads the driver.
 3. `./install.sh --status` shows the kernel, the DKMS entry, the loaded modules and the device nodes.
 4. Add the [udev rule](#device-permissions) below if normal users will open the card, then read the firmware version with `dx_open_rt --info` from [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
