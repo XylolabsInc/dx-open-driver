@@ -3,19 +3,18 @@ Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 The patches under driver/patches/ and the files under driver/ are licensed
 under GNU GPL version 2 only (SPDX-License-Identifier: GPL-2.0-only). See
-LICENSE. The patches modify GPL-2.0 files in DEEPX-AI/dx_rt_npu_linux_driver
-v2.7.0 (commit 8455be625439e005d7b3a375cc79087f4b570404).
-https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.0
+LICENSE. The patches modify sources from DEEPX-AI/dx_rt_npu_linux_driver
+v2.7.1 (commit 815a0383a823e92592a2c0e5016d954ac59f5627).
+https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.1
 
 Copyright in the upstream files remains with DEEPX and the contributors
 identified in the source notices.
 
-The upstream repository's top-level LICENSE file is a DEEPX proprietary
-notice, but the kernel module sources it ships, including every file these
-patches touch, carry SPDX-License-Identifier: GPL-2.0 headers and declare
-MODULE_LICENSE("GPL v2"). The modules also use GPL-only kernel symbols and
-include code derived from the Linux kernel's dw-edma driver. These patches
-follow the per-file GPL-2.0 terms.
+The upstream repository is licensed under GPL-2.0-only. The upstream ioctl
+headers dxrt_drv.h and dx_message.h carry GPL-2.0-only WITH Linux-syscall-note.
+The modules declare MODULE_LICENSE("GPL v2") and include code derived from
+the Linux kernel's dw-edma driver and the Xilinx XDMA driver. The patches
+preserve the original source notices.
 
 The Thunderbolt/USB4 setup scripts, udev rule and README under
 thunderbolt-linux/ are licensed under the Apache License, Version 2.0

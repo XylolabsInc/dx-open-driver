@@ -18,7 +18,7 @@ FAST_CAPS_V2 reports the effective block limit, min(fast_sg_max_blocks,
 doorbell in fast_lock() returns -ENODEV instead of -1.
 
 diff --git a/modules/include/dx_pcie_api.h b/modules/include/dx_pcie_api.h
-index 0fef628..f0c3329 100644
+index 678152f..4d92a29 100644
 --- a/modules/include/dx_pcie_api.h
 +++ b/modules/include/dx_pcie_api.h
 @@ -65,6 +65,7 @@ struct dx_fast_window *dx_fast_window_map(struct dw_edma *dw,
@@ -30,7 +30,7 @@ index 0fef628..f0c3329 100644
  			   bool unsafe, long seq);
  void dx_fast_quiesced(struct dw_edma *dw, long seq);
 diff --git a/modules/pci_deepx/dx_fast_dma.inc b/modules/pci_deepx/dx_fast_dma.inc
-index 274d3a4..aa8b36c 100644
+index 9cedff6..34c7a6d 100644
 --- a/modules/pci_deepx/dx_fast_dma.inc
 +++ b/modules/pci_deepx/dx_fast_dma.inc
 @@ -18,6 +18,13 @@ static uint fast_sg_max_blocks = 32;
@@ -48,7 +48,7 @@ index 274d3a4..aa8b36c 100644
   * doorbell with a deadline check between blocks. */
  #define DX_FAST_SG_SEG		(1U << 20)
 diff --git a/modules/pci_deepx/dx_sgdma.c b/modules/pci_deepx/dx_sgdma.c
-index 5abc734..ffa4ee6 100644
+index a07eefb..34a052f 100644
 --- a/modules/pci_deepx/dx_sgdma.c
 +++ b/modules/pci_deepx/dx_sgdma.c
 @@ -592,10 +592,16 @@ int dx_pcie_reset_dma_channels(int dev_id)
@@ -95,10 +95,10 @@ index 5abc734..ffa4ee6 100644
  				pr_warn("[%s] dev %d CH%d still stuck (CS=%u) after terminate\n",
  					__func__, dev_id, i, cs);
 diff --git a/modules/rt/dxrt_drv_recovery.c b/modules/rt/dxrt_drv_recovery.c
-index f5d1387..8b58102 100644
+index 5c0f729..5783688 100644
 --- a/modules/rt/dxrt_drv_recovery.c
 +++ b/modules/rt/dxrt_drv_recovery.c
-@@ -562,6 +562,23 @@ void dxrt_kick_fw_update_recovery_nodlmsg(struct dxdev *dev)
+@@ -738,6 +738,23 @@ void dxrt_watch_late_ready(struct dxdev *dev, int epoch, bool need_drop)
  /* Recovery readiness probe                                           */
  /* ------------------------------------------------------------------ */
  
@@ -122,19 +122,42 @@ index f5d1387..8b58102 100644
  void dxrt_recovery_ready_work_fn(struct work_struct *work)
  {
      struct dxdev *dev = container_of(to_delayed_work(work),
-@@ -661,6 +678,7 @@ void dxrt_recovery_ready_work_fn(struct work_struct *work)
-     atomic_inc(&dev->recovery_count);
-     WRITE_ONCE(dev->last_recovery_jiffies, (u64)jiffies);
+@@ -843,6 +860,11 @@ void dxrt_recovery_ready_work_fn(struct work_struct *work)
+         }
+     }
  
++    /* Both an on-time and a late reboot reach this point while fenced. */
++    if (!dxrt_readiness_active(dev, dw, start_epoch))
++        return;
 +    dxrt_forget_fast_acks(dev);
-     atomic_set(&dev->recovering, 0);
-     smp_mb();
-     atomic_set(&dev->dev_state, DXRT_STATE_READY);
++
+     /* Keep normal mailbox traffic gated until the stable-check has
+      * released msg_lock. No queue mutex is held across that wait.
+      */
 diff --git a/modules/rt/dxrt_fast.inc b/modules/rt/dxrt_fast.inc
-index 62bc80d..612917a 100644
+index 3325d58..d6f746b 100644
 --- a/modules/rt/dxrt_fast.inc
 +++ b/modules/rt/dxrt_fast.inc
-@@ -531,9 +531,8 @@ static int fast_lock(struct dxrt_file_ctx *ctx, dxrt_queue_t __iomem *q, u32 que
+@@ -467,12 +467,16 @@ static bool fast_alive(struct dxrt_file_ctx *ctx)
+ static void fast_timeout(struct dxrt_file_ctx *ctx)
+ {
+ 	struct dxdev *d = ctx->dx;
++	unsigned long flags;
+ 
+-	if (fast_alive(ctx) && atomic_cmpxchg(&d->dev_state, DXRT_STATE_READY,
+-					     DXRT_STATE_FW_HANG) == DXRT_STATE_READY) {
++	/* A retired epoch cannot fence a device that has recovered since. */
++	spin_lock_irqsave(&d->recovery_state_lock, flags);
++	if (fast_alive(ctx)) {
+ 		atomic_set(&d->last_recovery_reason, DX_RECOVERY_REASON_FW_TIMEOUT);
++		atomic_set(&d->dev_state, DXRT_STATE_FW_HANG);
+ 		dx_pcie_enqueue_event_response(d->id, ERR_FW_TIMEOUT);
+ 	}
++	spin_unlock_irqrestore(&d->recovery_state_lock, flags);
+ }
+ 
+ /* Poll an MMIO word for a value (or its absence) with the 3.0.0 budget of
+@@ -543,9 +547,8 @@ static int fast_lock(struct dxrt_file_ctx *ctx, dxrt_queue_t __iomem *q, u32 que
  	}
  	dx_ft_stamp(dev, DX_FT_SUB_FULL);
  	dxrt_lock_queue(q);
@@ -146,7 +169,7 @@ index 62bc80d..612917a 100644
  	dx_ft_stamp(dev, DX_FT_SUB_LOCKBELL);
  	ret = fast_poll_word(&q->flag, 1, true, opts & FAST_OPT_SUBMIT);
  	dx_ft_stamp(dev, DX_FT_SUB_LOCKED);
-@@ -1179,11 +1178,13 @@ static long fast_command(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned l
+@@ -1191,11 +1194,13 @@ static long fast_command(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned l
  		return copy_to_user((void __user *)arg, &caps, sizeof(caps)) ? -EFAULT : 0;
  	}
  	if (cmd == DXRT_IOCTL_FAST_CAPS_V2) {

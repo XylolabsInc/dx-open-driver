@@ -1,14 +1,14 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only
      Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
-# `dxm1-open` 3.2.3 patches and build
+# `dxm1-open` 3.3.0 patches and build
 
 To install the driver, follow the [repository README](../README.md#quickstart-for-agents).
 This page describes what the scripts here do.
 
 ## Patch series
 
-The patches apply in order on [DEEPX-AI/dx_rt_npu_linux_driver v2.7.0](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.0).
+The patches apply in order on [DEEPX-AI/dx_rt_npu_linux_driver v2.7.1](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.1).
 `DXRT_IOCTL_MESSAGE` (`0x40184400`) is unchanged, so `libdxrt.so` still works.
 Rationale and measurements: [docs/changes-from-upstream.md](../docs/changes-from-upstream.md).
 
@@ -18,21 +18,21 @@ Rationale and measurements: [docs/changes-from-upstream.md](../docs/changes-from
 - `0004`: [4 MiB window, polled SG, async execution, and chains](patches/0004-dxm1-v32-window-async-pdma.patch)
 - `0005` / `0006`: [ABI 3 1 MiB mapping cap](patches/0005-dxm1-v32-abi3-cap-sg-blocks.patch) and [opt-in polled SG](patches/0006-dxm1-v32-sg-opt-in.patch)
 - `0007` to `0009`: [no device fence on late/mismatched replies](patches/0007-dxm1-v32-no-lockout.patch), [abandoned DMA reclaim](patches/0008-dxm1-v32-free-held-dma.patch), and [reclaim hardening](patches/0009-dxm1-v32-reclaim-hardening.patch)
-- `0010`: [Linux 7.3 build support and the V3 high-queue address](patches/0010-dxm1-kernel-7.3-and-high-queue.patch)
+- `0010`: [Linux 7.3 and 7.4 build support and the V3 high-queue address](patches/0010-dxm1-kernel-7.3-and-high-queue.patch)
 
 ## Scripts
 
 | Script | What it does |
 | --- | --- |
-| `prepare.sh OUT` | Copies the upstream `modules/` tree into an empty `OUT` and applies every patch with `git apply --whitespace=error-all` |
+| `prepare.sh OUT` | Copies the upstream `modules/` tree into an empty `OUT`, checks and applies every patch, and writes the RT and PCIe versions from `dkms.conf` |
 | `build.sh OUT [KERNEL_RELEASE]` | Runs `prepare.sh`, builds against `/lib/modules/KERNEL_RELEASE/build` (default: running kernel) and copies `dx_dma.ko` and `dxrt_driver.ko` into `OUT` |
-| `install.sh` | Run as root through the top-level `install.sh`. Stages the patched tree in `/usr/src/dxm1-open-3.2.3`, removes older `dxrt-driver-dkms` and `dxm1-open` DKMS entries, then runs `dkms add`, `build` and `install` and loads `dxrt_driver` |
+| `install.sh` | Run as root through the top-level `install.sh`. Stages the patched tree in `/usr/src/dxm1-open-3.3.0`, removes older `dxrt-driver-dkms` and `dxm1-open` DKMS entries, then runs `dkms add`, `build` and `install` and loads `dxrt_driver` |
 
 `prepare.sh` finds the upstream source in this order:
 
 1. `DX_SOURCE`, if set.
-2. `/usr/src/dxrt-driver-dkms-2.7.0-2`, left by DEEPX's own DKMS package.
-3. A shallow clone of `DX_UPSTREAM_URL` at `DX_UPSTREAM_TAG` (defaults: the DEEPX repository and `v2.7.0`). Set `DX_AUTO_FETCH=0` to turn this off.
+2. `/usr/src/dxrt-driver-dkms-2.7.1-2`, left by DEEPX's own DKMS package, for the default tag.
+3. A shallow clone of `DX_UPSTREAM_URL` at `DX_UPSTREAM_TAG` (defaults: the DEEPX repository and `v2.7.1`). Set `DX_AUTO_FETCH=0` to turn this off.
 
 `build.sh` runs `make` with `-j4`; set `JOBS` to change that. The DKMS entry
 ([dkms.conf](dkms.conf)) sets `AUTOINSTALL="yes"`, so DKMS rebuilds the

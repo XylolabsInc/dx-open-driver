@@ -51,6 +51,9 @@ typedef int wait_queue_head_t;
 #define DX_EVENT_QUEUE_SIZE 2
 #define DXRT_MOD_VERSION_NUMBER 1
 #define DXRT_RUNTIME_VERSION_SUFFIX "stub"
+#define DX_DLMSG_READY_RTOS_BOOTED BIT(0)
+#define DX_DLMSG_READY_QUEUE_V2 BIT(4)
+#define DX_NORMAL_QUEUE_MAX 2
 #define __user
 #define __free(name) __attribute__((cleanup(end_io)))
 
@@ -73,6 +76,8 @@ enum { ERR_NONE, NTFY_NONE };
 #define smp_mb() ((void)0)
 #define smp_mb__after_atomic() ((void)0)
 #define EXPORT_SYMBOL_GPL(name)
+#define module_param_named(name, value, type, mode)
+#define MODULE_PARM_DESC(name, description)
 #define atomic_read(p) (*(p))
 #define atomic_set(p, value) (*(p) = (value))
 #define atomic_inc(p) (++*(p))
@@ -192,6 +197,9 @@ struct dw_edma_pcie_data {
 
 typedef struct { u32 enable; } dxrt_queue_t;
 typedef struct { void *data; } dxrt_message_t;
+typedef struct { u32 req_id; } dxrt_request_acc_t;
+typedef struct { bool rtos_up; u32 ready_flags; } dx_download_msg;
+struct vm_area_struct;
 struct inode { int minor; int *i_cdev; };
 struct file { struct inode *f_inode; void *private_data; };
 struct dxrt_file_ctx {
@@ -208,6 +216,7 @@ struct dxdev {
     struct mutex recovery_mutex, request_queue_mutex, request_queue1_mutex;
     struct mutex request_queue2_mutex, request_high_queue_mutex;
     dxrt_queue_t *request_queue, *request_queue1, *request_queue2, *request_high_queue;
+    dx_download_msg *dl;
     bool fast_ack_due[3];
     wait_queue_head_t response_wq[MAX_PCIE_CH_NUM + 1], event_wq;
 };
@@ -218,6 +227,7 @@ static int identity_frees, down_events, up_events, engine_stops, dma_removes;
 static int registry_purges, health_delay;
 static unsigned long jiffies;
 static unsigned int writes, mapped_bars;
+static unsigned int v1_enqueues, v2_enqueues, queue_acks, lock_doorbells, request_doorbells;
 static int failed_bar = -1;
 
 static void mock_free(void *ptr)
@@ -410,6 +420,34 @@ static struct dw_edma_chan *dchan2dw_edma_chan(struct dma_chan *chan) { return c
 static unsigned int timeout = 500;
 
 static void writel(u32 value, void *addr) { *(u32 *)addr = value; writes++; }
+
+static u32 cmpxchg(u32 *value, u32 expected, u32 desired)
+{
+    u32 before = *value;
+
+    if (before == expected)
+        *value = desired;
+    return before;
+}
+
+static bool dx_dlmsg_rtos_up(dx_download_msg *dl) { return dl && dl->rtos_up; }
+static u32 dx_dlmsg_ready_flags(dx_download_msg *dl) { return dl->ready_flags; }
+static bool dxrt_is_queue_full(dxrt_queue_t *queue) { return false; }
+static int dxrt_lock_queue(dxrt_queue_t *queue) { return 1; }
+static int dxrt_lock_check(dxrt_queue_t *queue) { return 1; }
+static void dxrt_unlock_queue(dxrt_queue_t *queue) {}
+static int dxrt_enqueue(dxrt_queue_t *queue, dxrt_request_acc_t *req) { v1_enqueues++; return 0; }
+static int dxrt_enqueue_v2(dxrt_queue_t *queue, dxrt_request_acc_t *req) { v2_enqueues++; return 0; }
+static int dxrt_enqueue_irq_done(dxrt_queue_t *queue) { queue_acks++; return 0; }
+static int dx_pcie_notify_req_to_device(int id, int queue, int lock)
+{
+    if (lock)
+        lock_doorbells++;
+    else
+        request_doorbells++;
+    return 0;
+}
+
 #include "driver-under-test.h"
 
 static void end_io(struct dw_edma **dw)
@@ -599,6 +637,43 @@ static void test_bar_mapping(void)
     assert(mapped_bars == (BIT(0) | BIT(2) | BIT(3)));
 }
 
+static void test_queue_protocol(void)
+{
+    struct pci_dev pdev = endpoint();
+    struct dw_edma dw = { .pdev = &pdev, .dev_state = DX_DEV_LIVE, .link_state = DX_LINK_UP };
+    dx_download_msg fw = { .rtos_up = true,
+                           .ready_flags = DX_DLMSG_READY_RTOS_BOOTED | DX_DLMSG_READY_QUEUE_V2 };
+    struct dxdev dev = { .type = DX_ACC, .dl = &fw };
+    struct dxrt_file_ctx ctx = { .dx = &dev, .binding = &dw };
+    struct mutex lock = {};
+    dxrt_queue_t queue = { .enable = 1 };
+    dxrt_request_acc_t req = { .req_id = 42 };
+
+    binding = &dw;
+    dx_dev_publish(binding);
+    assert(dxrt_queue_proto_current() == DXRT_QUEUE_PROTO_V1);
+    assert(dxrt_npu_run_requset_acc(&dev, &req, &queue, &lock, DX_NORMAL_QUEUE0) == 0);
+    assert(v1_enqueues == 1 && v2_enqueues == 0 && queue_acks == 1);
+    assert(lock_doorbells == 1 && request_doorbells == 1);
+    assert(dxrt_fast_mmap(&ctx, NULL) == 0);
+
+    /* Model separate module loads for the read-only parameter. */
+    dxrt_queue_proto_param = DXRT_QUEUE_PROTO_V2;
+    assert(dxrt_fast_mmap(&ctx, NULL) == -EOPNOTSUPP);
+    assert(dxrt_npu_run_requset_acc(&dev, &req, &queue, &lock, DX_NORMAL_QUEUE0) == 0);
+    assert(v1_enqueues == 1 && v2_enqueues == 1 && queue_acks == 1);
+    assert(lock_doorbells == 1 && request_doorbells == 2);
+
+    dxrt_queue_proto_param = 0;
+    assert(dxrt_fast_mmap(&ctx, NULL) == -EOPNOTSUPP);
+    dev.recovery_epoch++;
+    fw.ready_flags &= ~DX_DLMSG_READY_QUEUE_V2;
+    assert(dxrt_queue_proto_current() == DXRT_QUEUE_PROTO_V2);
+    assert(dxrt_npu_run_requset_acc(&dev, &req, &queue, &lock, DX_NORMAL_QUEUE0) == -EOPNOTSUPP);
+    assert(v1_enqueues == 1 && v2_enqueues == 1 && dw.io_users == 1);
+    binding = NULL;
+}
+
 int main(void)
 {
     remove_device(true);
@@ -617,5 +692,7 @@ int main(void)
     puts("PASS 7 high queue maps to BAR3 + 0x9e00 and uses its doorbells");
     test_bar_mapping();
     puts("PASS 8 each BAR maps once and probe returns mapping errors");
+    test_queue_protocol();
+    puts("PASS 9 V2-capable firmware defaults to V1, and V2 rejects fast mmap");
     return 0;
 }

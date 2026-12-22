@@ -4,7 +4,7 @@
 # DX-M1 over Thunderbolt 3/4 and USB4
 
 Setup for a DX-M1 (`1ff4:0100`) in a PCIe-tunneling Thunderbolt or USB4 M.2
-enclosure. It installs [`dxm1-open` 3.2.3](../driver/README.md), a udev rule
+enclosure. It installs [`dxm1-open` 3.3.0](../driver/README.md), a udev rule
 that gives the `dxnpu` group access (mode `0660`) and keeps the link out of
 runtime power saving, and optionally authorizes the enclosure with `boltctl`.
 

@@ -36,10 +36,18 @@ index a704183..5d8edf8 100644
  int dx_sgdma_init(int dev_id);
  void dx_sgdma_deinit(int dev_id);
 diff --git a/modules/include/dxrt_drv.h b/modules/include/dxrt_drv.h
-index 646fc3f..8737124 100644
+index bfe1192..56edf00 100644
 --- a/modules/include/dxrt_drv.h
 +++ b/modules/include/dxrt_drv.h
-@@ -594,6 +594,7 @@ struct dxrt_driver {
+@@ -576,6 +576,7 @@ struct dxdev {
+     atomic_t recovery_epoch;        /* Monotonic counter: increments each recovery */
+     u32 queue_proto_latch;          /* see dxrt_queue_proto(); 0 = unlatched */
+     struct mutex recovery_mutex;    /* Serializes concurrent recovery requests */
++    spinlock_t recovery_state_lock; /* Serializes epoch and state transitions */
+     spinlock_t error_lock;
+ 
+     /* ---- Recovery state machine (see RECOVERY_OVERVIEW.md) ---- */
+@@ -608,6 +609,7 @@ struct dxrt_driver {
  };
  
  struct dxrt_file_ctx {
@@ -47,11 +55,30 @@ index 646fc3f..8737124 100644
      struct dxdev *dx;
      atomic_t terminating;
      pid_t owner_tgid;
+@@ -638,6 +640,9 @@ void dxrt_kick_cpu_reset_recovery(struct dxdev *dev);
+ void dxrt_kick_fw_update_recovery(struct dxdev *dev);
+ void dxrt_kick_fw_update_recovery_nodlmsg(struct dxdev *dev);
+ void dxrt_recovery_ready_work_fn(struct work_struct *work);
++bool dxrt_recovery_transition(struct dxdev *dev, int epoch,
++                              dxrt_dev_state_t from, dxrt_dev_state_t to);
++void dxrt_watch_late_ready(struct dxdev *dev, int epoch, bool need_drop);
+ /* Module params */
+ extern unsigned int dxrt_perm_fail_window_ms;
+ extern unsigned int dxrt_perm_fail_max_retries;
+@@ -684,8 +689,6 @@ uint32_t dx_dlmsg_ready_flags(dx_download_msg __iomem *msg);
+ bool     dx_dlmsg_mailbox_ready(dx_download_msg __iomem *msg);
+ bool     dx_dlmsg_rtos_up(dx_download_msg __iomem *msg);
+ void     dx_dlmsg_log_state(dx_download_msg __iomem *msg, int id, const char *tag);
+-bool     dx_dlmsg_wait_mailbox_ready(dx_download_msg __iomem *msg,
+-                                     unsigned int timeout_ms);
+ 
+ /* ---- DXRT_CMD_PCIE subcommands (must match firmware dx_message.h) ---- */
+ /* Existing: 0..3 owned by GET_PCIE_INFO/CLEAR_ERR_STAT/LINK_FLAP/AER_INJECT */
 diff --git a/modules/pci_deepx/dw-edma-core.c b/modules/pci_deepx/dw-edma-core.c
-index f02ede1..a653e8c 100644
+index c7c64cd..9597be1 100644
 --- a/modules/pci_deepx/dw-edma-core.c
 +++ b/modules/pci_deepx/dw-edma-core.c
-@@ -1963,7 +1963,17 @@ static int dw_edma_device_terminate_all(struct dma_chan *dchan)
+@@ -1967,7 +1967,17 @@ static int dw_edma_device_terminate_all(struct dma_chan *dchan)
  	/* Drop any chunk that was staged but not launched. */
  	chan->pending_launch_chunk = NULL;
  
@@ -70,7 +97,7 @@ index f02ede1..a653e8c 100644
  		/* Do nothing */
  	} else if (chan->status == EDMA_ST_PAUSE) {
  		chan->status = EDMA_ST_IDLE;
-@@ -2792,6 +2802,8 @@ static irqreturn_t dw_edma_interrupt(int irq, void *data, bool write)
+@@ -2796,6 +2806,8 @@ static irqreturn_t dw_edma_interrupt(int irq, void *data, bool write)
  #ifdef DMA_PERF_MEASURE
  	struct dw_edma_info *info;
  #endif
@@ -79,7 +106,7 @@ index f02ede1..a653e8c 100644
  	if (write) {
  		total = dw->wr_ch_cnt;
  		off = 0;
-@@ -2879,6 +2891,8 @@ static irqreturn_t dw_edma_single_msi_interrupt(int irq, void *data)
+@@ -2883,6 +2895,8 @@ static irqreturn_t dw_edma_single_msi_interrupt(int irq, void *data)
      irqreturn_t ret = IRQ_NONE;
      irqreturn_t r;
  
@@ -88,7 +115,7 @@ index f02ede1..a653e8c 100644
      r = dw_edma_interrupt_write(irq, data);
      if (r == IRQ_HANDLED)
          ret = IRQ_HANDLED;
-@@ -2901,6 +2915,8 @@ static irqreturn_t dw_edma_user_irq_npu(int irq, void *data)
+@@ -2905,6 +2919,8 @@ static irqreturn_t dw_edma_user_irq_npu(int irq, void *data)
  	struct dx_edma_irq *dw_irq = data;
  	struct dx_dma_user_irq *user_irq = &dw_irq->user_irq;
  
@@ -97,7 +124,7 @@ index f02ede1..a653e8c 100644
  	dbg_irq("[%d][%s] called!! data:%p, name:%s, msi:0x%x, data:0x%x\n",
  		irq, __func__, data, user_irq->name, dw_irq->msi.address_lo, dw_irq->msi.data);
  
-@@ -2914,6 +2930,8 @@ static irqreturn_t dw_edma_user_events(int irq, void *data)
+@@ -2918,6 +2934,8 @@ static irqreturn_t dw_edma_user_events(int irq, void *data)
  	struct dx_edma_irq *dw_irq = data;
  	struct dx_dma_user_irq *user_irq = &dw_irq->user_irq;
  
@@ -106,7 +133,7 @@ index f02ede1..a653e8c 100644
  	dbg_irq("[%d][%s] called!! data:%p, name:%s, msi:0x%x\n",
  		irq, __func__, data, user_irq->name, dw_irq->msi.address_lo);
  
-@@ -3408,7 +3426,8 @@ int dx_dma_probe(struct dw_edma_chip *chip)
+@@ -3412,7 +3430,8 @@ int dx_dma_probe(struct dw_edma_chip *chip)
  	/* Disable eDMA, only to establish the ideal initial conditions */
  	dw_edma_v0_core_off(dw);
  
@@ -116,7 +143,7 @@ index f02ede1..a653e8c 100644
  	err = dw_edma_irq_request(chip, &wr_alloc, &rd_alloc);
  	if (err)
  		goto err_irq_free;
-@@ -3434,8 +3453,6 @@ int dx_dma_probe(struct dw_edma_chip *chip)
+@@ -3438,8 +3457,6 @@ int dx_dma_probe(struct dw_edma_chip *chip)
  	}
  	dw_edma_v0_core_engine_enable(dw->chan);
  
@@ -125,7 +152,7 @@ index f02ede1..a653e8c 100644
  
  #if IS_ENABLED(CONFIG_DX_AI_ACCEL_RT)
  	if (dx_pcie_message_init(dw->idx)) {
-@@ -3483,7 +3500,7 @@ err_irq_free:
+@@ -3487,7 +3504,7 @@ err_irq_free:
  }
  
  
@@ -134,7 +161,7 @@ index f02ede1..a653e8c 100644
  {
  	struct dw_edma_chan *chan, *_chan;
  	struct device *dev = chip->dev;
-@@ -3492,8 +3509,9 @@ int dx_dma_remove(struct dw_edma_chip *chip)
+@@ -3496,8 +3513,9 @@ int dx_dma_remove(struct dw_edma_chip *chip)
  
  	WRITE_ONCE(dw->shutting_down, true);
  
@@ -146,7 +173,7 @@ index f02ede1..a653e8c 100644
  
  	/*
  	 * Flush in-flight shadow work early so terminate_all doesn't
-@@ -3582,7 +3600,8 @@ int dx_dma_remove(struct dw_edma_chip *chip)
+@@ -3586,7 +3604,8 @@ int dx_dma_remove(struct dw_edma_chip *chip)
  	/* Power management */
  	if (dw->pm_runtime_managed)
  		pm_runtime_disable(dev);
@@ -157,10 +184,10 @@ index f02ede1..a653e8c 100644
  	return 0;
  }
 diff --git a/modules/pci_deepx/dw-edma-pcie.c b/modules/pci_deepx/dw-edma-pcie.c
-index 307d41f..a0c69e2 100644
+index fdba3cc..08fc018 100644
 --- a/modules/pci_deepx/dw-edma-pcie.c
 +++ b/modules/pci_deepx/dw-edma-pcie.c
-@@ -9,6 +9,7 @@
+@@ -13,6 +13,7 @@
  #include <linux/kernel.h>
  #include <linux/module.h>
  #include <linux/pci.h>
@@ -168,7 +195,7 @@ index 307d41f..a0c69e2 100644
  #include <linux/device.h>
  #include <linux/msi.h>
  #include <linux/irq.h>
-@@ -27,6 +28,7 @@
+@@ -31,6 +32,7 @@
  #include "dx_dma_sysfs.h"
  #include "dx_link_health.h"
  #include "dx_message.h"
@@ -176,7 +203,7 @@ index 307d41f..a0c69e2 100644
  #include "dx_buf_registry.h"
  #include "version.h"
  
-@@ -381,6 +383,20 @@ static void dw_edma_pcie_get_vsec_dma_data(struct pci_dev *pdev,
+@@ -385,6 +387,20 @@ static void dw_edma_pcie_get_vsec_dma_data(struct pci_dev *pdev,
  	pci_dbg(pdev, "Header Type      : 0x%x\n", pdev->hdr_type);
  }
  
@@ -197,7 +224,7 @@ index 307d41f..a0c69e2 100644
  static int dx_dma_pcie_probe(struct pci_dev *pdev,
  			      const struct pci_device_id *pid)
  {
-@@ -390,7 +406,9 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
+@@ -394,7 +410,9 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
  	struct dw_edma_chip *chip;
  	struct dw_edma *dw;
  	int err, nr_irqs;
@@ -208,7 +235,7 @@ index 307d41f..a0c69e2 100644
  	int total_irqs, multi_irqs __maybe_unused;
  	u8 revision_id, prog_if;
  
-@@ -411,7 +429,9 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
+@@ -415,7 +433,9 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
  	 */
  	dw_edma_pcie_get_vsec_dma_data(pdev, &vsec_data);
  	/* Mapping PCI BAR regions */
@@ -219,7 +246,7 @@ index 307d41f..a0c69e2 100644
  	for (i = 0; i < vsec_data.user_reg_cnt; i++) {
  		mask |= BIT(vsec_data.users[i].bar);
  	}
-@@ -421,10 +441,12 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
+@@ -425,10 +445,12 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
  	for (i = 0; i < vsec_data.rd_ch_cnt; i++) {
  		mask |= BIT(vsec_data.ll_rd[i].bar);
  	}
@@ -236,7 +263,7 @@ index 307d41f..a0c69e2 100644
  	}
  
  	pci_set_master(pdev);
-@@ -464,10 +486,23 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
+@@ -468,10 +490,23 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
  	if (!chip)
  		return -ENOMEM;
  
@@ -261,7 +288,7 @@ index 307d41f..a0c69e2 100644
  	/* Set number of IRQS */
  	dw->dx_ver = pdata->version;
  	pci_err(pdev, "dw->dx_ver: %d\n", dw->dx_ver);
-@@ -537,23 +572,13 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
+@@ -541,23 +576,13 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
  	dw->event_irq_idx = get_nr_user_irqs(dw) - 1;
  	pci_dbg(pdev, "Error irq index: %d\n", dw->event_irq_idx);
  
@@ -292,7 +319,7 @@ index 307d41f..a0c69e2 100644
  	}
  
  	/* Data structure initialization */
-@@ -567,7 +592,7 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
+@@ -571,7 +596,7 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
  	dw->wr_ch_cnt = vsec_data.wr_ch_cnt;
  	dw->rd_ch_cnt = vsec_data.rd_ch_cnt;
  
@@ -301,7 +328,7 @@ index 307d41f..a0c69e2 100644
  	if (!dw->rg_region.vaddr) {
  		err = -ENOMEM;
  		goto err_irq_vectors;
-@@ -585,7 +610,7 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
+@@ -589,7 +614,7 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
  	dw->dma_desc_bar_num   = vsec_data.ll_wr[0].bar;
  	{
  		struct dx_edma_region *iatu = &dw->iatu_region;
@@ -310,7 +337,7 @@ index 307d41f..a0c69e2 100644
  		if (!iatu->vaddr) {
  			pci_err(pdev, "iATU BAR#%d mapping fail!\n", vsec_data.iatu.bar);
  			err = -ENOMEM;
-@@ -601,7 +626,7 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
+@@ -605,7 +630,7 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
  	dw->user_bar_cnt = vsec_data.user_reg_cnt;
  	for (i = 0; i < dw->user_bar_cnt; i++) {
  		struct dx_user_region *npu = &dw->npu_region[i];
@@ -319,7 +346,7 @@ index 307d41f..a0c69e2 100644
  		if (!npu->vaddr) {
  			pci_err(pdev, "USER BAR#%d mapping Fail!\n", vsec_data.users[i].bar);
  			err = -ENOMEM;
-@@ -619,7 +644,7 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
+@@ -623,7 +648,7 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
  		struct dx_edma_region *ll_region = &dw->ll_region_wr[i];
  		struct dx_edma_block *ll_block = &vsec_data.ll_wr[i];
  
@@ -328,7 +355,7 @@ index 307d41f..a0c69e2 100644
  		if (!ll_region->vaddr) {
  			err = -ENOMEM;
  			goto err_irq_vectors;
-@@ -636,7 +661,7 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
+@@ -640,7 +665,7 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
  		struct dx_edma_region *ll_region = &dw->ll_region_rd[i];
  		struct dx_edma_block *ll_block = &vsec_data.ll_rd[i];
  
@@ -337,7 +364,7 @@ index 307d41f..a0c69e2 100644
  		if (!ll_region->vaddr) {
  			err = -ENOMEM;
  			goto err_irq_vectors;
-@@ -726,10 +751,6 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
+@@ -730,10 +755,6 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
  	if (err)
  		goto err_irq_vectors;
  
@@ -348,7 +375,7 @@ index 307d41f..a0c69e2 100644
  	mutex_init(&chip->dw->wr_lock);
  	mutex_init(&chip->dw->rd_lock);
  	mutex_init(&chip->dw->outbound_mem_lock);
-@@ -741,6 +762,20 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
+@@ -745,6 +766,20 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
  		goto err_dev_list_remove;
  	}
  
@@ -369,7 +396,7 @@ index 307d41f..a0c69e2 100644
  	/* Mailbox is usable here and no cdev/RT user can race us yet. */
  	dx_pcie_send_stable_check(chip->dw->idx);
  
-@@ -758,18 +793,9 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
+@@ -762,18 +797,9 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
  	dw_edma_thread_init(chip->dw->idx);
  	chip->dw->init_completed = true;
  
@@ -391,7 +418,7 @@ index 307d41f..a0c69e2 100644
  
  	pci_err(pdev, "[%s] Probe Done!!\n", __func__);
  
-@@ -778,8 +804,9 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
+@@ -782,8 +808,9 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
  err_dma_sysfs_remove:
  	dx_dma_sysfs_device_remove(pdev);
  err_dma_remove:
@@ -403,7 +430,7 @@ index 307d41f..a0c69e2 100644
  	dx_dma_sysfs_device_release(pdev);
  	pci_set_drvdata(pdev, NULL);
  
-@@ -791,49 +818,56 @@ err_irq_vectors:
+@@ -795,49 +822,56 @@ err_irq_vectors:
  	return err;
  }
  
@@ -492,7 +519,7 @@ index 307d41f..a0c69e2 100644
  static int dx_dma_reinit_hw(struct pci_dev *pdev, struct dw_edma *dw);
  
  #ifdef CONFIG_PM_SLEEP
-@@ -847,11 +881,9 @@ static int dx_pcie_suspend(struct device *dev)
+@@ -851,11 +885,9 @@ static int dx_pcie_suspend(struct device *dev)
  	if (!chip || !chip->dw)
  		return 0;
  
@@ -507,7 +534,7 @@ index 307d41f..a0c69e2 100644
  
  	return 0;
  }
-@@ -867,21 +899,14 @@ static int dx_pcie_resume(struct device *dev)
+@@ -871,21 +903,14 @@ static int dx_pcie_resume(struct device *dev)
  	if (!chip || !chip->dw)
  		return 0;
  
@@ -535,7 +562,7 @@ index 307d41f..a0c69e2 100644
  }
  
  static SIMPLE_DEV_PM_OPS(dx_pcie_pm_ops, dx_pcie_suspend, dx_pcie_resume);
-@@ -901,19 +926,22 @@ static void dx_dma_quiesce_channels(struct dw_edma *dw)
+@@ -905,19 +930,22 @@ static void dx_dma_quiesce_channels(struct dw_edma *dw)
  
  	/* Block new submissions */
  	atomic_set(&dw->dev_state, DX_DEV_AER_RESET);
@@ -566,7 +593,7 @@ index 307d41f..a0c69e2 100644
  
  	/* Wake all sleeping transfer threads via hw_err */
  	for (i = 0; i < dw->wr_ch_cnt + dw->rd_ch_cnt; i++) {
-@@ -957,17 +985,11 @@ static pci_ers_result_t dx_dma_pcie_error_detected(struct pci_dev *pdev,
+@@ -961,17 +989,11 @@ static pci_ers_result_t dx_dma_pcie_error_detected(struct pci_dev *pdev,
  	if (!chip || !chip->dw)
  		return PCI_ERS_RESULT_DISCONNECT;
  
@@ -588,7 +615,7 @@ index 307d41f..a0c69e2 100644
  
  	if (error == pci_channel_io_perm_failure)
  		return PCI_ERS_RESULT_DISCONNECT;
-@@ -984,12 +1006,7 @@ static pci_ers_result_t dx_dma_pcie_error_slot_reset(struct pci_dev *pdev)
+@@ -988,12 +1010,7 @@ static pci_ers_result_t dx_dma_pcie_error_slot_reset(struct pci_dev *pdev)
  	if (!chip || !chip->dw)
  		return PCI_ERS_RESULT_DISCONNECT;
  
@@ -602,7 +629,7 @@ index 307d41f..a0c69e2 100644
  	if (dx_dma_reinit_hw(pdev, chip->dw) < 0) {
  		pci_err(pdev, "reinit_hw failed after slot_reset\n");
  		return PCI_ERS_RESULT_DISCONNECT;
-@@ -1007,15 +1024,6 @@ static void dx_dma_pcie_error_resume(struct pci_dev *pdev)
+@@ -1011,15 +1028,6 @@ static void dx_dma_pcie_error_resume(struct pci_dev *pdev)
  	if (!chip || !chip->dw)
  		return;
  
@@ -618,7 +645,7 @@ index 307d41f..a0c69e2 100644
  	dx_link_health_start(chip->dw);
  }
  
-@@ -1034,11 +1042,9 @@ static void dx_dma_pcie_reset_prepare(struct pci_dev *pdev)
+@@ -1038,11 +1046,9 @@ static void dx_dma_pcie_reset_prepare(struct pci_dev *pdev)
  	if (!chip || !chip->dw)
  		return;
  
@@ -633,7 +660,7 @@ index 307d41f..a0c69e2 100644
  }
  
  static void dx_dma_pcie_reset_done(struct pci_dev *pdev)
-@@ -1052,7 +1058,6 @@ static void dx_dma_pcie_reset_done(struct pci_dev *pdev)
+@@ -1056,7 +1062,6 @@ static void dx_dma_pcie_reset_done(struct pci_dev *pdev)
  
  	if (dx_dma_reinit_hw(pdev, chip->dw) < 0)
  		pci_err(pdev, "reinit_hw failed after reset_done\n");
@@ -641,7 +668,7 @@ index 307d41f..a0c69e2 100644
  
  	/* Restart health worker after reset recovery if user enabled it. */
  	dx_link_health_start(chip->dw);
-@@ -1131,7 +1136,7 @@ static void dx_dma_pcie_shutdown(struct pci_dev *pdev)
+@@ -1135,7 +1140,7 @@ static void dx_dma_pcie_shutdown(struct pci_dev *pdev)
  	link_state = dx_pcie_check_link_health(dw);
  	ret = pci_read_config_word(pdev, PCI_COMMAND, &command);
  	mmio_safe = link_state == DX_LINK_UP &&
@@ -651,10 +678,10 @@ index 307d41f..a0c69e2 100644
  	if (mmio_safe)
  		dx_dma_quiesce_channels(dw);
 diff --git a/modules/pci_deepx/dw-edma-v0-core.c b/modules/pci_deepx/dw-edma-v0-core.c
-index 3f74188..fae06dd 100644
+index 5bbf1e8..9b31773 100644
 --- a/modules/pci_deepx/dw-edma-v0-core.c
 +++ b/modules/pci_deepx/dw-edma-v0-core.c
-@@ -34,6 +34,7 @@ static inline bool dx_pcie_has_flr(struct pci_dev *dev)
+@@ -38,6 +38,7 @@ static inline bool dx_pcie_has_flr(struct pci_dev *dev)
  
  #include "dx_lib.h"
  #include "dx_util.h"
@@ -662,7 +689,7 @@ index 3f74188..fae06dd 100644
  
  enum dw_edma_control {
  	DW_EDMA_V0_CB					= BIT(0),
-@@ -762,6 +763,26 @@ static void edma_reprogram_hw(struct dw_edma *dw)
+@@ -766,6 +767,26 @@ static void edma_reprogram_hw(struct dw_edma *dw)
  	SET_BOTH_32(dw, int_mask, 0);
  }
  
@@ -689,7 +716,7 @@ index 3f74188..fae06dd 100644
  /*
   * dw_edma_v0_core_edma_restore - Restore eDMA after link recovery (no SBR)
   *
-@@ -781,7 +802,7 @@ int dw_edma_v0_core_edma_restore(struct dw_edma *dw)
+@@ -785,7 +806,7 @@ int dw_edma_v0_core_edma_restore(struct dw_edma *dw)
  	struct msi_msg cached_msi = {0};
  	unsigned long timeout;
  	u32 test_val;
@@ -698,7 +725,7 @@ index 3f74188..fae06dd 100644
  
  	if (!pdev)
  		return -EIO;
-@@ -789,8 +810,9 @@ int dw_edma_v0_core_edma_restore(struct dw_edma *dw)
+@@ -793,8 +814,9 @@ int dw_edma_v0_core_edma_restore(struct dw_edma *dw)
  	pr_info("[edma_restore] restoring PCI config + eDMA (no SBR)\n");
  
  	/* Restore PCI config space (BARs, command, MSI cap) from saved state */
@@ -710,7 +737,7 @@ index 3f74188..fae06dd 100644
  
  	/*
  	 * Wait for BAR MMIO to become accessible.
-@@ -801,6 +823,8 @@ int dw_edma_v0_core_edma_restore(struct dw_edma *dw)
+@@ -805,6 +827,8 @@ int dw_edma_v0_core_edma_restore(struct dw_edma *dw)
  	 */
  	timeout = jiffies + msecs_to_jiffies(2000);
  	do {
@@ -719,7 +746,7 @@ index 3f74188..fae06dd 100644
  		test_val = GET_32(dw, wr_engine_en);
  		if (test_val != (u32)~0u)
  			break;
-@@ -901,15 +925,6 @@ int dw_edma_v0_core_edma_restore(struct dw_edma *dw)
+@@ -905,15 +929,6 @@ int dw_edma_v0_core_edma_restore(struct dw_edma *dw)
  			GET_RW_32(dw, EDMA_DIR_READ, int_mask));
  	}
  
@@ -735,7 +762,7 @@ index 3f74188..fae06dd 100644
  	return 0;
  }
  
-@@ -1181,8 +1196,8 @@ int dw_edma_v0_core_pcie_reset(struct dw_edma *dw)
+@@ -1185,8 +1200,8 @@ int dw_edma_v0_core_pcie_reset(struct dw_edma *dw)
  	int ret;
  
  	pdev = dw->pdev;
@@ -746,7 +773,7 @@ index 3f74188..fae06dd 100644
  		return -EIO;
  	}
  
-@@ -1198,7 +1213,9 @@ int dw_edma_v0_core_pcie_reset(struct dw_edma *dw)
+@@ -1202,7 +1217,9 @@ int dw_edma_v0_core_pcie_reset(struct dw_edma *dw)
  
  	/* Snapshot MSI + PCI config before the reset clears them. */
  	dx_edma_save_msi_before_reset(dw, &saved_msi);
@@ -757,7 +784,7 @@ index 3f74188..fae06dd 100644
  
  reset_again:
  	if (use_sbr) {
-@@ -1225,14 +1242,15 @@ reset_again:
+@@ -1229,14 +1246,15 @@ reset_again:
  				goto reset_again;
  			}
  			pr_err("[pcie_reset] FLR failed and no safe SBR available; cannot reset endpoint\n");
@@ -776,7 +803,7 @@ index 3f74188..fae06dd 100644
  
  	/* Reprogram a validated MSI message (SBR zeroed all eDMA registers). */
  	ret = dx_edma_restore_msi_after_reset(dw, &saved_msi);
-@@ -1244,13 +1262,6 @@ reset_again:
+@@ -1248,13 +1266,6 @@ reset_again:
  
  	dx_edma_pcie_reset_diag(dw, pdev);
  
@@ -790,7 +817,7 @@ index 3f74188..fae06dd 100644
  	/*
  	 * FLR keeps the EP firmware alive and may not clear a latched channel
  	 * error (CS=1/2).  If FLR left a channel stuck and the host can perform
-@@ -1594,7 +1605,8 @@ static void dx_dma_release_helper_channel(struct dma_chan_lock *target_lock,
+@@ -1598,7 +1609,8 @@ static void dx_dma_release_helper_channel(struct dma_chan_lock *target_lock,
  
  static bool dx_dma_mmio_poll_allowed(struct dw_edma *dw)
  {
@@ -800,7 +827,7 @@ index 3f74188..fae06dd 100644
  		atomic_read(&dw->link_state) == DX_LINK_UP &&
  		!atomic_read(&dw->background_recovery_paused);
  }
-@@ -1855,7 +1867,7 @@ void dw_edma_v0_core_cancel_prepared(struct dw_edma_chunk *chunk, bool is_llm)
+@@ -1859,7 +1871,7 @@ void dw_edma_v0_core_cancel_prepared(struct dw_edma_chunk *chunk, bool is_llm)
  {
  	struct dw_edma_chan *chan = chunk->chan;
  
@@ -809,7 +836,7 @@ index 3f74188..fae06dd 100644
  		return;
  
  	/* A prepared LLM chunk masked data Done while helper-copying the LLI.
-@@ -1872,6 +1884,8 @@ int dw_edma_v0_core_prepare_start(struct dw_edma_chunk *chunk, bool first,
+@@ -1876,6 +1888,8 @@ int dw_edma_v0_core_prepare_start(struct dw_edma_chunk *chunk, bool first,
  	struct dw_edma *dw = chan->chip->dw;
  	int ret;
  
@@ -819,10 +846,10 @@ index 3f74188..fae06dd 100644
  		dw_edma_v0_core_unmask_done_abort_int(chan);
  
 diff --git a/modules/pci_deepx/dw-edma-v0-debugfs.c b/modules/pci_deepx/dw-edma-v0-debugfs.c
-index 7d7cb40..a7f0449 100644
+index af902c3..cbfcb33 100644
 --- a/modules/pci_deepx/dw-edma-v0-debugfs.c
 +++ b/modules/pci_deepx/dw-edma-v0-debugfs.c
-@@ -15,6 +15,7 @@
+@@ -19,6 +19,7 @@
  #include "dw-edma-core.h"
  #include "dw-edma-thread.h"
  #include "dx_util.h"
@@ -830,7 +857,7 @@ index 7d7cb40..a7f0449 100644
  
  #define REGS_ADDR(name) \
  	((void __force *)&regs->name)
-@@ -41,22 +42,22 @@
+@@ -45,22 +46,22 @@
  #define CHANNEL_STR				"channel"
  #define REGISTERS_STR				"registers"
  
@@ -863,7 +890,7 @@ index 7d7cb40..a7f0449 100644
  	if (dw->mf == DX_DMA_MF_EDMA_LEGACY &&
  	    reg >= (void __iomem *)&regs->type.legacy.ch) {
  		void __iomem *ptr = &regs->type.legacy.ch;
-@@ -65,14 +66,16 @@ static int dw_edma_debugfs_u32_get(void *data, u64 *val)
+@@ -69,14 +70,16 @@ static int dw_edma_debugfs_u32_get(void *data, u64 *val)
  		u16 ch;
  
  		for (ch = 0; ch < dw->wr_ch_cnt; ch++)
@@ -884,7 +911,7 @@ index 7d7cb40..a7f0449 100644
  				goto legacy_sel_rd;
  			}
  
-@@ -96,19 +99,25 @@ legacy_sel_wr:
+@@ -100,19 +103,25 @@ legacy_sel_wr:
  }
  DEFINE_DEBUGFS_ATTRIBUTE(fops_x32, dw_edma_debugfs_u32_get, NULL, "0x%08llx\n");
  
@@ -915,7 +942,7 @@ index 7d7cb40..a7f0449 100644
  				    struct dentry *dir)
  {
  	int nr_entries;
-@@ -125,11 +134,12 @@ static void dw_edma_debugfs_regs_ch(struct dw_edma_v0_ch_regs __iomem *regs,
+@@ -129,11 +138,12 @@ static void dw_edma_debugfs_regs_ch(struct dw_edma_v0_ch_regs __iomem *regs,
  	};
  
  	nr_entries = ARRAY_SIZE(debugfs_regs);
@@ -930,7 +957,7 @@ index 7d7cb40..a7f0449 100644
  	const struct debugfs_entries debugfs_regs[] = {
  		/* eDMA global registers */
  		WR_REGISTER(engine_en),
-@@ -174,11 +184,11 @@ static void dw_edma_debugfs_regs_wr(struct dentry *dir)
+@@ -178,11 +188,11 @@ static void dw_edma_debugfs_regs_wr(struct dentry *dir)
  		return;
  
  	nr_entries = ARRAY_SIZE(debugfs_regs);
@@ -944,7 +971,7 @@ index 7d7cb40..a7f0449 100644
  					   regs_dir);
  	}
  
-@@ -189,15 +199,13 @@ static void dw_edma_debugfs_regs_wr(struct dentry *dir)
+@@ -193,15 +203,13 @@ static void dw_edma_debugfs_regs_wr(struct dentry *dir)
  		if (!ch_dir)
  			return;
  
@@ -963,7 +990,7 @@ index 7d7cb40..a7f0449 100644
  	const struct debugfs_entries debugfs_regs[] = {
  		/* eDMA global registers */
  		RD_REGISTER(engine_en),
-@@ -243,11 +251,11 @@ static void dw_edma_debugfs_regs_rd(struct dentry *dir)
+@@ -247,11 +255,11 @@ static void dw_edma_debugfs_regs_rd(struct dentry *dir)
  		return;
  
  	nr_entries = ARRAY_SIZE(debugfs_regs);
@@ -977,7 +1004,7 @@ index 7d7cb40..a7f0449 100644
  					   regs_dir);
  	}
  
-@@ -258,15 +266,13 @@ static void dw_edma_debugfs_regs_rd(struct dentry *dir)
+@@ -262,15 +270,13 @@ static void dw_edma_debugfs_regs_rd(struct dentry *dir)
  		if (!ch_dir)
  			return;
  
@@ -996,7 +1023,7 @@ index 7d7cb40..a7f0449 100644
  	const struct debugfs_entries debugfs_regs[] = {
  		REGISTER(ctrl_data_arb_prior),
  		REGISTER(ctrl),
-@@ -279,10 +285,10 @@ static void dw_edma_debugfs_regs(void)
+@@ -283,10 +289,10 @@ static void dw_edma_debugfs_regs(void)
  		return;
  
  	nr_entries = ARRAY_SIZE(debugfs_regs);
@@ -1010,7 +1037,7 @@ index 7d7cb40..a7f0449 100644
  }
  
  static int dx_pcie_bandwidth_show(struct seq_file *s, void *unused)
-@@ -330,12 +336,12 @@ static const struct file_operations dx_pcie_clear_bandwidth_fops = {
+@@ -334,12 +340,12 @@ static const struct file_operations dx_pcie_clear_bandwidth_fops = {
  
  void dw_edma_v0_debugfs_on(struct dw_edma_chip *chip)
  {
@@ -1026,7 +1053,7 @@ index 7d7cb40..a7f0449 100644
  		return;
  
  	dw->debugfs = debugfs_create_dir(dw->name, NULL);
-@@ -346,7 +352,7 @@ void dw_edma_v0_debugfs_on(struct dw_edma_chip *chip)
+@@ -350,7 +356,7 @@ void dw_edma_v0_debugfs_on(struct dw_edma_chip *chip)
  	debugfs_create_u16("wr_ch_cnt", 0444, dw->debugfs, &dw->wr_ch_cnt);
  	debugfs_create_u16("rd_ch_cnt", 0444, dw->debugfs, &dw->rd_ch_cnt);
  
@@ -1035,7 +1062,7 @@ index 7d7cb40..a7f0449 100644
  
  	/* bandwidth */
  	debugfs_create_file("bandwidth", 0444, dw->debugfs, NULL, &dx_pcie_bandwidth_fops);
-@@ -355,7 +361,8 @@ void dw_edma_v0_debugfs_on(struct dw_edma_chip *chip)
+@@ -359,7 +365,8 @@ void dw_edma_v0_debugfs_on(struct dw_edma_chip *chip)
  
  void dw_edma_v0_debugfs_off(struct dw_edma_chip *chip)
  {
@@ -1046,10 +1073,10 @@ index 7d7cb40..a7f0449 100644
  		return;
  
 diff --git a/modules/pci_deepx/dx_cdev.c b/modules/pci_deepx/dx_cdev.c
-index abeed90..68fdb62 100644
+index 49e898a..39c6e9a 100644
 --- a/modules/pci_deepx/dx_cdev.c
 +++ b/modules/pci_deepx/dx_cdev.c
-@@ -12,15 +12,13 @@
+@@ -15,15 +15,13 @@
  #include "dx_sgdma_cdev.h"
  #include "dx_cdev_ctrl.h"
  #include "dx_lib.h"
@@ -1066,9 +1093,9 @@ index abeed90..68fdb62 100644
  
  enum cdev_type {
  	CHAR_USER,
-@@ -107,166 +105,60 @@ ssize_t xdma_dev_instance_show(struct device *dev,
- static DEVICE_ATTR_RO(xdma_dev_instance);
- #endif
+@@ -85,164 +83,60 @@ int dx_cdev_check(const char *fname, struct dx_dma_cdev *xcdev, bool check_engin
+ 	return 0;
+ }
  
 -#ifdef DX_DEBUG_FS
 -static int config_kobject(struct dw_edma *dw, struct dx_dma_cdev *xcdev, enum cdev_type type, u16 cnt)
@@ -1078,8 +1105,8 @@ index abeed90..68fdb62 100644
 +	struct dx_dma_pci_dev *xpdev = container_of(ref, struct dx_dma_pci_dev, lifetime);
  
 -	switch (type) {
--	case CHAR_XDMA_H2C:
--	case CHAR_XDMA_C2H:
+-	case CHAR_DMA_H2C:
+-	case CHAR_DMA_C2H:
 -		rv = kobject_set_name(&xcdev->cdev.kobj, devnode_names[type],
 -			dw->idx, cnt);
 -		break;
@@ -1143,7 +1170,6 @@ index abeed90..68fdb62 100644
 - */
  int char_close(struct inode *inode, struct file *file)
  {
--	// struct xdma_dev *xdev;
 -	struct dx_dma_cdev *xcdev = (struct dx_dma_cdev *)file->private_data;
 -
 -	if (!xcdev) {
@@ -1188,7 +1214,6 @@ index abeed90..68fdb62 100644
 -static int create_sys_device(struct dx_dma_cdev *xcdev, enum cdev_type type, int idx)
 +static int destroy_xcdev(struct dx_dma_cdev *xcdev)
  {
--	// struct xdma_dev *xdev = xcdev->xdev;
 -	int last_param = 0;
 -
 -	if (type == CHAR_USER) {
@@ -1260,7 +1285,7 @@ index abeed90..68fdb62 100644
  static int create_xcdev(struct dx_dma_pci_dev *xpdev, struct dx_dma_cdev *xcdev,
  			int bar, enum cdev_type type, u16 cnt)
  {
-@@ -293,17 +185,11 @@ static int create_xcdev(struct dx_dma_pci_dev *xpdev, struct dx_dma_cdev *xcdev,
+@@ -268,17 +162,11 @@ static int create_xcdev(struct dx_dma_pci_dev *xpdev, struct dx_dma_cdev *xcdev,
  	 * do not register yet, create kobjects and name them,
  	 */
  	xcdev->magic = MAGIC_CHAR;
@@ -1278,7 +1303,7 @@ index abeed90..68fdb62 100644
  	switch (type) {
  	case CHAR_USER:
  		/* minor number is type index for non-SGDMA interfaces */
-@@ -325,43 +211,29 @@ static int create_xcdev(struct dx_dma_pci_dev *xpdev, struct dx_dma_cdev *xcdev,
+@@ -300,43 +188,29 @@ static int create_xcdev(struct dx_dma_pci_dev *xpdev, struct dx_dma_cdev *xcdev,
  		dx_cdev_event_init(xcdev, cnt);
  		break;
  	default:
@@ -1339,7 +1364,7 @@ index abeed90..68fdb62 100644
  }
  #endif
  
-@@ -425,7 +297,7 @@ static void xpdev_free(struct dx_dma_pci_dev *xpdev)
+@@ -397,7 +271,7 @@ static void xpdev_free(struct dx_dma_pci_dev *xpdev)
  		dw->xpdev = NULL;
  	atomic_dec(&xpdev_cnt);
  	pr_info("xpdev 0x%p, cnt:%d dx_dma_device_close.\n", xpdev, atomic_read(&xpdev_cnt));
@@ -1348,7 +1373,7 @@ index abeed90..68fdb62 100644
  }
  
  static struct dx_dma_pci_dev *xpdev_alloc(struct pci_dev *pdev, struct dw_edma *dw)
-@@ -436,6 +308,8 @@ static struct dx_dma_pci_dev *xpdev_alloc(struct pci_dev *pdev, struct dw_edma *
+@@ -408,6 +282,8 @@ static struct dx_dma_pci_dev *xpdev_alloc(struct pci_dev *pdev, struct dw_edma *
  		return NULL;
  	memset(xpdev, 0, sizeof(*xpdev));
  
@@ -1357,7 +1382,7 @@ index abeed90..68fdb62 100644
  	xpdev->magic = MAGIC_DEVICE;
  	xpdev->pdev = pdev;
  	xpdev->user_max = 16;
-@@ -494,7 +368,6 @@ int xpdev_create_interfaces(struct dw_edma_chip *chip)
+@@ -466,7 +342,6 @@ int xpdev_create_interfaces(struct dw_edma_chip *chip)
  	xpdev_flag_set(xpdev, XDF_CDEV_SG);
  
  	/* initialize user character device */
@@ -1365,7 +1390,7 @@ index abeed90..68fdb62 100644
  	for (i = 0; i < chip->dw->user_bar_cnt; i++)	{
  		rv = create_xcdev(xpdev, &xpdev->user_cdev[i], chip->dw->npu_region[i].bar_num, CHAR_USER, i);
  		if (rv < 0) {
-@@ -529,7 +402,6 @@ void xpdev_release_interfaces(struct dx_dma_pci_dev *xpdev)
+@@ -501,7 +376,6 @@ void xpdev_release_interfaces(struct dx_dma_pci_dev *xpdev)
  }
  EXPORT_SYMBOL_GPL(xpdev_release_interfaces);
  
@@ -1373,7 +1398,7 @@ index abeed90..68fdb62 100644
  #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0))
  static char *dx_dma_devnode(const struct device *dev, umode_t *mode)
  #else
-@@ -537,7 +409,7 @@ static char *dx_dma_devnode(struct device *dev, umode_t *mode)
+@@ -509,7 +383,7 @@ static char *dx_dma_devnode(struct device *dev, umode_t *mode)
  #endif
  {
  	if (mode)
@@ -1382,7 +1407,7 @@ index abeed90..68fdb62 100644
  	return NULL;
  }
  
-@@ -552,7 +424,6 @@ int dx_cdev_init(void)
+@@ -524,7 +398,6 @@ int dx_cdev_init(void)
  		pr_err(DX_DMA_NODE_NAME ": failed to create class");
  		return -EINVAL;
  	}
@@ -1391,10 +1416,10 @@ index abeed90..68fdb62 100644
  
  	/* using kmem_cache_create to enable sequential cleanup */
 diff --git a/modules/pci_deepx/dx_cdev_ctrl.c b/modules/pci_deepx/dx_cdev_ctrl.c
-index 0812338..bf094eb 100644
+index 17843ac..f9920c5 100644
 --- a/modules/pci_deepx/dx_cdev_ctrl.c
 +++ b/modules/pci_deepx/dx_cdev_ctrl.c
-@@ -20,39 +20,7 @@
+@@ -23,39 +23,7 @@
  #define xlx_access_ok(X, Y, Z) access_ok(X, Y, Z)
  #endif
  
@@ -1435,7 +1460,7 @@ index 0812338..bf094eb 100644
  {
  	struct dw_edma *dw = xcdev->xpdev->dw;
  	void __iomem *bar_addr = NULL;
-@@ -60,7 +28,9 @@ static void __iomem *xcdev_get_match_bar_addr(struct dx_dma_cdev *xcdev)
+@@ -63,7 +31,9 @@ static void __iomem *xcdev_get_match_bar_addr(struct dx_dma_cdev *xcdev)
  
  	for (i = 0; i < dw->user_bar_cnt; i++) {
  		if (xcdev->bar == dw->npu_region[i].bar_num) {
@@ -1446,7 +1471,7 @@ index 0812338..bf094eb 100644
  			break;
  		}
  	}
-@@ -73,22 +43,24 @@ static ssize_t char_ctrl_read(struct file *fp, char __user *buf, size_t count,
+@@ -76,22 +46,24 @@ static ssize_t char_ctrl_read(struct file *fp, char __user *buf, size_t count,
  		loff_t *pos)
  {
  	struct dx_dma_cdev *xcdev = (struct dx_dma_cdev *)fp->private_data;
@@ -1474,7 +1499,7 @@ index 0812338..bf094eb 100644
  
  	//w = read_register(reg);
  	w = ioread32(reg);
-@@ -96,7 +68,7 @@ static ssize_t char_ctrl_read(struct file *fp, char __user *buf, size_t count,
+@@ -99,7 +71,7 @@ static ssize_t char_ctrl_read(struct file *fp, char __user *buf, size_t count,
  			__func__, reg, (long)count, (int)*pos, w);
  	rv = copy_to_user(buf, &w, 4);
  	if (rv)
@@ -1483,7 +1508,7 @@ index 0812338..bf094eb 100644
  
  	*pos += 4;
  	return 4;
-@@ -106,27 +78,31 @@ static ssize_t char_ctrl_write(struct file *file, const char __user *buf,
+@@ -109,27 +81,31 @@ static ssize_t char_ctrl_write(struct file *file, const char __user *buf,
  			size_t count, loff_t *pos)
  {
  	struct dx_dma_cdev *xcdev = (struct dx_dma_cdev *)file->private_data;
@@ -1519,7 +1544,7 @@ index 0812338..bf094eb 100644
  
  	dbg_sg("%s(0x%08x @%p, count=%ld, pos=%d)\n",
  			__func__, w, reg, (long)count, (int)*pos);
-@@ -249,19 +225,17 @@ static long perf_get_ioctl(struct dx_dma_cdev *xcdev, void __user *arg)
+@@ -252,19 +228,17 @@ static long perf_get_ioctl(struct dx_dma_cdev *xcdev, void __user *arg)
  static long char_ctrl_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
  {
  	struct dx_dma_cdev *xcdev = (struct dx_dma_cdev *)filp->private_data;
@@ -1542,14 +1567,13 @@ index 0812338..bf094eb 100644
  	dbg_sg("cmd 0x%x, dw 0x%p, pdev 0x%p.\n", cmd, dw, dw->pdev);
  
  	if (_IOC_TYPE(cmd) != DX_DMA_IOC_MAGIC) {
-@@ -321,82 +295,13 @@ static long char_ctrl_ioctl(struct file *filp, unsigned int cmd, unsigned long a
+@@ -318,81 +292,13 @@ static long char_ctrl_ioctl(struct file *filp, unsigned int cmd, unsigned long a
  	return 0;
  }
  
 -/* maps the PCIe BAR into user space for memory-like access using mmap() */
 -static int bridge_mmap(struct file *file, struct vm_area_struct *vma)
 -{
--	// struct xdma_dev *xdev;
 -	struct dx_dma_cdev *xcdev = (struct dx_dma_cdev *)file->private_data;
 -	struct dw_edma *dw = xcdev->xpdev->dw;
 -	unsigned long off;
@@ -1866,10 +1890,26 @@ index 5969c11..bf6a9c3 100644
  		}
  		pci_info(dw->pdev, "link health monitor enabled\n");
 diff --git a/modules/pci_deepx/dx_message.c b/modules/pci_deepx/dx_message.c
-index 3447e15..e5f313a 100644
+index 3447e15..be7db74 100644
 --- a/modules/pci_deepx/dx_message.c
 +++ b/modules/pci_deepx/dx_message.c
-@@ -546,6 +546,8 @@ static uint32_t dx_pcie_is_notify_enable(struct dx_pcie_msg *dx_msg)
+@@ -7,6 +7,7 @@
+  */
+ #include <linux/mutex.h>
+ #include <linux/delay.h>
++#include <linux/iopoll.h>
+ #include <linux/rcupdate.h>
+ 
+ // #include "dx_cdev_ctrl.h"
+@@ -19,6 +20,7 @@
+ #include "dx_message.h"
+ #include "dx_cdev_ctrl.h"
+ #include "dx_mmio_compat.h"
++#include "dxrt_recovery_cfg.h"
+ 
+ #define MSGRAM_MSG_OFFSET_V3       (0x7000) /* Base address of message */
+ #define MSGRAM_REQUEST0_OFFSET_V3  (0x1000)
+@@ -546,6 +548,8 @@ static uint32_t dx_pcie_is_notify_enable(struct dx_pcie_msg *dx_msg)
  	uint32_t ret = 0, retry = 0;
  	while (retry++ < 1000) {
  		ret = readl(dx_notify_addr(dx_msg, EP_IRQ_MSG_EN_OFFSET));
@@ -1878,7 +1918,7 @@ index 3447e15..e5f313a 100644
  		if (ret)
  			break;
  		udelay(10);
-@@ -561,7 +563,9 @@ void dx_pcie_notify_msg_to_device(u32 dev_id)
+@@ -561,7 +565,9 @@ void dx_pcie_notify_msg_to_device(u32 dev_id)
  		return;
  	dx_msg = dw->dx_msg;
  
@@ -1889,7 +1929,37 @@ index 3447e15..e5f313a 100644
  		if(dw->dx_ver == 3) {
  			writel(1, dx_notify_addr(dx_msg, EP_IRQ_MSG_OFFSET));
  		}
-@@ -636,7 +640,7 @@ int dx_pcie_notify_req_to_device(u32 dev_id, u32 queue, u8 lock)
+@@ -587,13 +593,15 @@ EXPORT_SYMBOL_GPL(dx_pcie_notify_msg_to_device);
+ 
+ /*
+  * Tell the EP that the host driver finished probing so it can time its
+- * LTSSM stability window from here.  Fire-and-forget: the EP falls back to
+- * its own periodic check if this never arrives.
++ * LTSSM stability window from here. Probe and link reinit run this before
++ * publishing a live transport. Wait for the ACK before RT can use the mailbox.
+  */
+ void dx_pcie_send_stable_check(u32 dev_id)
+ {
+ 	void __iomem *msg = dx_pcie_get_message_area(dev_id);
+ 	void __iomem *dl = dx_pcie_get_dl_area(dev_id);
++	u32 ack;
++	int ret;
+ 
+ 	if (!msg || !dl)
+ 		return;
+@@ -612,6 +620,11 @@ void dx_pcie_send_stable_check(u32 dev_id)
+ 	writel(0, msg + DX_MSG_OFF_ACK); /* ack==0 marks the slot pending */
+ 
+ 	dx_pcie_notify_msg_to_device(dev_id);
++	ret = read_poll_timeout(readl, ack, ack == 1 || ack == U32_MAX, 1000,
++				DXRT_STABLE_CHECK_ACK_TIMEOUT_MS * 1000, false,
++				msg + DX_MSG_OFF_ACK);
++	if (ret || ack == U32_MAX)
++		pr_warn("dx_pcie: stable-check not acked (dev=%u)\n", dev_id);
+ }
+ EXPORT_SYMBOL_GPL(dx_pcie_send_stable_check);
+ 
+@@ -636,7 +649,7 @@ int dx_pcie_notify_req_to_device(u32 dev_id, u32 queue, u8 lock)
  	struct dx_pcie_msg *dx_msg;
  	int ret = 0;
  
@@ -1922,10 +1992,10 @@ index d52995d..60b0b5d 100644
  
  	pr_info("[%s] dev %d DMA channel reset %s\n",
 diff --git a/modules/pci_deepx/dx_sgdma_cdev.c b/modules/pci_deepx/dx_sgdma_cdev.c
-index 139dffa..edcabee 100644
+index d95b285..58aa60b 100644
 --- a/modules/pci_deepx/dx_sgdma_cdev.c
 +++ b/modules/pci_deepx/dx_sgdma_cdev.c
-@@ -26,6 +26,7 @@
+@@ -29,6 +29,7 @@
  #include "dw-edma-thread.h"
  #include "dw-edma-v0-core.h"
  #include "dx_util.h"
@@ -1933,7 +2003,7 @@ index 139dffa..edcabee 100644
  
  #define IOCTL_PRINT 1
  
-@@ -71,28 +72,14 @@ static loff_t dx_sgdma_cdev_llseek(struct file *file, loff_t off, int whence)
+@@ -74,28 +75,14 @@ static loff_t dx_sgdma_cdev_llseek(struct file *file, loff_t off, int whence)
  
  /* when open() is called */
  int dx_sgdma_cdev_open(struct inode *inode, struct file *filp) {
@@ -1965,7 +2035,7 @@ index 139dffa..edcabee 100644
  
  	spin_lock_irqsave(&xcdev->lock, flags);
  	xcdev->f_count++;
-@@ -100,7 +87,7 @@ int dx_sgdma_cdev_open(struct inode *inode, struct file *filp) {
+@@ -103,7 +90,7 @@ int dx_sgdma_cdev_open(struct inode *inode, struct file *filp) {
  
  	dbg_sg("[%s][%s][%s] Device_#%d NPU_#%d called!(count:%d)\n", __func__,
  		!xcdev->write ? "W" : "R",
@@ -1974,7 +2044,7 @@ index 139dffa..edcabee 100644
  		dw->idx, xcdev->npu_id,
  		xcdev->f_count);
  	/* TODO - Check device busy */
-@@ -129,6 +116,8 @@ int dx_sgdma_cdev_open(struct inode *inode, struct file *filp) {
+@@ -132,6 +119,8 @@ int dx_sgdma_cdev_open(struct inode *inode, struct file *filp) {
  	if (ret)
  		goto err_open;
  
@@ -1983,7 +2053,7 @@ index 139dffa..edcabee 100644
  	return 0;
  
  err_open:
-@@ -141,10 +130,12 @@ err_open:
+@@ -144,10 +133,12 @@ err_open:
  /* when last close() is called */
  int dx_sgdma_cdev_release(struct inode *inode, struct file *filp) {
  	struct dx_dma_cdev *xcdev = (struct dx_dma_cdev *)filp->private_data;
@@ -1997,7 +2067,7 @@ index 139dffa..edcabee 100644
  	spin_lock_irqsave(&xcdev->lock, flags);
  	xcdev->f_count--;
  	count = xcdev->f_count;
-@@ -152,7 +143,7 @@ int dx_sgdma_cdev_release(struct inode *inode, struct file *filp) {
+@@ -155,7 +146,7 @@ int dx_sgdma_cdev_release(struct inode *inode, struct file *filp) {
  
  	dbg_sg("[%s][%s][%s] Device_#%d NPU_#%d called!(count:%d)\n", __func__,
  		!xcdev->write ? "W" : "R",
@@ -2006,7 +2076,7 @@ index 139dffa..edcabee 100644
  		dw->idx, xcdev->npu_id,
  		count);
  
-@@ -165,7 +156,7 @@ int dx_sgdma_cdev_release(struct inode *inode, struct file *filp) {
+@@ -168,7 +159,7 @@ int dx_sgdma_cdev_release(struct inode *inode, struct file *filp) {
  			dw_edma_dma_deallocation(&dw->rd_dma_chan[xcdev->npu_id]);
  	}
  
@@ -2015,7 +2085,7 @@ index 139dffa..edcabee 100644
  }
  
  long dx_sgdma_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long data) {
-@@ -184,9 +175,11 @@ long dx_sgdma_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long data
+@@ -187,9 +178,11 @@ long dx_sgdma_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long data
  /* Copy userspace buffer to kernel buffer  */
  ssize_t dx_sgdma_cdev_write(struct file *filp, const char __user *buf, size_t count, loff_t *pos) {
  	struct dx_dma_cdev *xcdev = (struct dx_dma_cdev *)filp->private_data;
@@ -2029,7 +2099,7 @@ index 139dffa..edcabee 100644
  	ret = dx_sgdma_write_user(dw, buf, (u64)*pos, count, xcdev->npu_id, false);
  
  	return ret;
-@@ -195,9 +188,11 @@ ssize_t dx_sgdma_cdev_write(struct file *filp, const char __user *buf, size_t co
+@@ -198,9 +191,11 @@ ssize_t dx_sgdma_cdev_write(struct file *filp, const char __user *buf, size_t co
  /* copy kernel buffer to userspace buffer, saved by write */
  ssize_t dx_sgdma_cdev_read(struct file *filp, char __user *buf, size_t count, loff_t *pos) {
  	struct dx_dma_cdev *xcdev = (struct dx_dma_cdev *)filp->private_data;
@@ -2139,10 +2209,10 @@ index 52a0d37..7bc0e66 100644
  #ifndef list_last_entry
  #define list_last_entry(ptr, type, member) list_entry((ptr)->prev, type, member)
 diff --git a/modules/pci_deepx/include/dw-edma-core.h b/modules/pci_deepx/include/dw-edma-core.h
-index a69b314..d8e487b 100644
+index fcae8c3..4f0f8ef 100644
 --- a/modules/pci_deepx/include/dw-edma-core.h
 +++ b/modules/pci_deepx/include/dw-edma-core.h
-@@ -9,6 +9,8 @@
+@@ -13,6 +13,8 @@
  #ifndef _DW_EDMA_CORE_H
  #define _DW_EDMA_CORE_H
  
@@ -2151,7 +2221,7 @@ index a69b314..d8e487b 100644
  #include <linux/msi.h>
  #include <linux/pci.h>
  #include <linux/interrupt.h>
-@@ -443,7 +445,14 @@ struct dw_edma {
+@@ -447,7 +449,14 @@ struct dw_edma {
  	struct work_struct		cleanup_work;
  
  	struct workqueue_struct		*shadow_wq; /* Dedicated WQ for parallel shadow builds */
@@ -2167,7 +2237,7 @@ index a69b314..d8e487b 100644
  
  	u16							dx_ver;			/* DXNN Version */
  	u16							user_bar_cnt;
-@@ -573,7 +582,7 @@ void dw_edma_free_single_burst(struct dw_edma_chan *chan, struct dw_edma_burst *
+@@ -577,7 +586,7 @@ void dw_edma_free_single_burst(struct dw_edma_chan *chan, struct dw_edma_burst *
  int dw_edma_process_done_if_stopped(struct dw_edma_chan *chan);
  bool dw_edma_shadow_transfer_active(struct dw_edma_chan *chan);
  int dx_dma_probe(struct dw_edma_chip *chip);
@@ -2177,7 +2247,7 @@ index a69b314..d8e487b 100644
  void set_user_irq_vec_table(struct dw_edma *dw);
  int get_nr_user_irqs(struct dw_edma *dw);
 diff --git a/modules/pci_deepx/include/dx_cdev.h b/modules/pci_deepx/include/dx_cdev.h
-index 7b0f4a2..a0675f2 100644
+index bb5afcb..982945a 100644
 --- a/modules/pci_deepx/include/dx_cdev.h
 +++ b/modules/pci_deepx/include/dx_cdev.h
 @@ -15,6 +15,7 @@
@@ -2188,7 +2258,7 @@ index 7b0f4a2..a0675f2 100644
  
  #include "dw-edma-core.h"
  
-@@ -77,13 +78,14 @@ struct dx_dma_cdev {
+@@ -76,13 +77,14 @@ struct dx_dma_cdev {
  	bool cdev_added;
  	unsigned long base;		/* bar access offset */
  	struct dx_dma_user_irq *user_irq;	/* IRQ value, if needed */
@@ -2204,7 +2274,7 @@ index 7b0f4a2..a0675f2 100644
  	unsigned long magic;		/* structure ID for sanity checks */
  	struct pci_dev *pdev;		/* pci device struct from probe() */
  	struct dw_edma *dw;
-@@ -125,6 +127,7 @@ struct cdev_async_io {
+@@ -124,6 +126,7 @@ struct cdev_async_io {
  	int err_cnt;
  };
  
@@ -2212,6 +2282,21 @@ index 7b0f4a2..a0675f2 100644
  int char_open(struct inode *inode, struct file *file);
  int char_close(struct inode *inode, struct file *file);
  int dx_cdev_check(const char *fname, struct dx_dma_cdev *xcdev, bool check_engine);
+diff --git a/modules/pci_deepx/include/dx_cdev_ctrl.h b/modules/pci_deepx/include/dx_cdev_ctrl.h
+index f05ed11..ea8e614 100644
+--- a/modules/pci_deepx/include/dx_cdev_ctrl.h
++++ b/modules/pci_deepx/include/dx_cdev_ctrl.h
+@@ -93,6 +93,10 @@ struct dx_dma_ioc_perf {
+ 					struct dx_dma_ioc_perf)
+ 
+ 
++#define IOCTL_XDMA_ADDRMODE_SET	_IOW('q', 4, int)
++#define IOCTL_XDMA_ADDRMODE_GET	_IOR('q', 5, int)
++#define IOCTL_XDMA_ALIGN_GET	_IOR('q', 6, int)
++
+ void dx_pcie_interrupt_event(int dev_id);
+ void dx_cdev_ctrl_init(struct dx_dma_cdev *xcdev);
+ 
 diff --git a/modules/pci_deepx/include/dx_link_health.h b/modules/pci_deepx/include/dx_link_health.h
 index c68db82..9491711 100644
 --- a/modules/pci_deepx/include/dx_link_health.h
@@ -2423,11 +2508,45 @@ index 4cd4114..a8e8512 100644
              drv->dev_class->devnode = dxrt_devnode;
          }
      }
+diff --git a/modules/rt/dxrt_drv_dl.c b/modules/rt/dxrt_drv_dl.c
+index 3577f7e..cda47f2 100644
+--- a/modules/rt/dxrt_drv_dl.c
++++ b/modules/rt/dxrt_drv_dl.c
+@@ -1,4 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
++// Modified 2026-12-22 for DX-M1 PCIe and runtime support.
+ /*
+  * Deepx Runtime Driver
+  *
+@@ -139,22 +141,3 @@ void dx_dlmsg_log_state(dx_download_msg __iomem *msg, int id, const char *tag)
+            dx_read32(msg, dx_download_msg, ready_flags),
+            dx_read32(msg, dx_download_msg, heartbeat));
+ }
+-
+-bool dx_dlmsg_wait_mailbox_ready(dx_download_msg __iomem *msg,
+-                                 unsigned int timeout_ms)
+-{
+-    unsigned long deadline;
+-
+-    if (!msg)
+-        return false;
+-
+-    deadline = jiffies + msecs_to_jiffies(timeout_ms);
+-    for (;;) {
+-        if (dx_dlmsg_mailbox_ready(msg))
+-            return true;
+-        if (time_after_eq(jiffies, deadline))
+-            return false;
+-        if (msleep_interruptible(20))
+-            return false;
+-    }
+-}
 diff --git a/modules/rt/dxrt_drv_message.c b/modules/rt/dxrt_drv_message.c
-index 73dea38..63af7dd 100644
+index c54d694..46e79a2 100644
 --- a/modules/rt/dxrt_drv_message.c
 +++ b/modules/rt/dxrt_drv_message.c
-@@ -149,7 +149,12 @@ void dxrt_device_init_early(struct dxdev *dev)
+@@ -150,7 +150,12 @@ void dxrt_device_init_early(struct dxdev *dev)
  
      /* Bind mailbox/request pointers before link callbacks can schedule
       * readiness work; callbacks themselves still do not touch BAR MMIO. */
@@ -2441,7 +2560,62 @@ index 73dea38..63af7dd 100644
  
      /* Register ISR→RT wake-up callbacks eagerly so link/response/event
       * notifications are delivered even without an open fd. */
-@@ -1104,12 +1109,15 @@ retry:
+@@ -172,6 +177,10 @@ void dxrt_device_init(struct dxdev* dev)
+     if (dev->type == DX_STD) {
+         /* do nothing */
+     } else {
++        if (dxrt_dev_state_errno(dev)) {
++            dx_pcie_set_init_completed(num);
++            return;
++        }
+         dxrt_bind_pcie_resources(dev, true);
+         dev->msg                = (dxrt_device_message_t*)dx_pcie_get_message_area(num);
+         dev->log                = (uint32_t*)dx_pcie_get_log_area(num);
+@@ -391,6 +400,11 @@ static void dxrt_query_msi_imwr(struct dxdev *dev)
+         return;
+ 
+     mutex_lock(&dev->msg_lock);
++    if (dxrt_dev_state_errno(dev)) {
++        dx_pcie_set_init_completed(num);
++        mutex_unlock(&dev->msg_lock);
++        return;
++    }
+     dev->msg->cmd     = DXRT_CMD_PCIE;
+     dev->msg->sub_cmd = DX_GET_MSI_IMWR;
+     dev->msg->size    = 0;
+@@ -465,6 +479,11 @@ static int dxrt_msg_general(struct dxdev *dev, dxrt_message_t *msg, struct dxrt_
+                     ret = dxrt_copy_to_user_io(num, (void __user*)(msg->data), DXRT_MSG_DATA_ADDR(dev), dev_msg_size);
+                 }
+             }
++#if IS_ACCELERATOR
++            /* Publish the reboot fence before the next mailbox command. */
++            if (ret == 0 && msg->cmd == DXRT_CMD_PCIE && msg->sub_cmd == DX_PCIE_CPU_RESET)
++                dxrt_kick_cpu_reset_recovery(dev);
++#endif
+ unlock_msg:
+             mutex_unlock(&dev->msg_lock);
+         }
+@@ -473,19 +492,6 @@ unlock_msg:
+             ret = 0;
+         }
+     }
+-#if IS_ACCELERATOR
+-    /*
+-     * FW-side cpu_reset is invisible to the PCIe link (LTSSM stays UP),
+-     * so the dx_dma link-health worker never fires DOWN/UP and dxrtd
+-     * keeps a stale session that will never receive matching responses
+-     * from the freshly-booted firmware.  Synthesize recovery here, AFTER
+-     * the ack has been read back to userspace, so the caller's ioctl
+-     * returns success first and then immediately sees DX_RECOVERY_STARTED
+-     * on the event queue.
+-     */
+-    if (ret == 0 && msg->cmd == DXRT_CMD_PCIE && msg->sub_cmd == DX_PCIE_CPU_RESET)
+-        dxrt_kick_cpu_reset_recovery(dev);
+-#endif
+     return ret;
+ }
+ 
+@@ -1193,12 +1199,15 @@ retry:
              if (atomic_read(&dev->response_pending[ch]) == 0) {
                  pr_debug(MODULE_NAME "%d: %s, ch%d: start to wait.\n", num, __func__, ch);
                  ret = wait_event_interruptible(dev->response_wq[ch],
@@ -2457,7 +2631,7 @@ index 73dea38..63af7dd 100644
                  if (ctx && atomic_read(&ctx->terminating))
                      return -ECANCELED;
                  ret = dxrt_dev_state_errno(dev);
-@@ -1185,11 +1193,14 @@ retry:
+@@ -1274,11 +1283,14 @@ retry:
                  return ret;
  
              wait_ret = wait_event_interruptible(dev->response_wq[ch],
@@ -2472,7 +2646,7 @@ index 73dea38..63af7dd 100644
              if (wait_ret == -ERESTARTSYS) {
                  pr_debug("%d: %s: interrupted by signal\n", num, __func__);
                  return -ERESTARTSYS;
-@@ -1269,10 +1280,13 @@ retry_output:
+@@ -1358,10 +1370,13 @@ retry_output:
              if (ret)
                  return ret;
              wait_ret = wait_event_interruptible(dev->response_wq[ch],
@@ -2486,7 +2660,7 @@ index 73dea38..63af7dd 100644
              if (wait_ret == -ERESTARTSYS)
                  return -ERESTARTSYS;
              if (ctx && atomic_read(&ctx->terminating))
-@@ -2005,12 +2019,15 @@ retry_after_recovery:
+@@ -2094,12 +2109,15 @@ retry_after_recovery:
          pr_debug(MODULE_NAME "%d:%d %s: recovery in progress, waiting...\n",
              num, current->tgid, __func__);
          wait_ret = wait_event_interruptible(dev->event_wq,
@@ -2502,7 +2676,7 @@ index 73dea38..63af7dd 100644
          /* Recovery done — fall through to normal event wait.
           * Queues were cleared during recovery, so the wait below
           * will block until the next real event arrives. */
-@@ -2023,13 +2040,16 @@ retry_after_recovery:
+@@ -2112,13 +2130,16 @@ retry_after_recovery:
      /* Wait for event with termination and recovery check */
      wait_ret = wait_event_interruptible(
          dev->event_wq,
@@ -2520,17 +2694,138 @@ index 73dea38..63af7dd 100644
      /* If woken by recovery starting, loop back and wait for it to finish
       * instead of returning -ECANCELED to user-space. */
      if (atomic_read(&dev->recovering))
-@@ -2269,7 +2289,8 @@ post_wait:
-         atomic_set(&dev->dev_state, DXRT_STATE_TRANSPORT_OK);
+@@ -2238,7 +2259,8 @@ static int dxrt_handle_rt_drv_info_sub(struct dxdev* dev, dxrt_message_t* msg, s
+  * dxrt_wait_fw_reboot_complete - Wait for FW to complete bootloader-level reboot.
+  * @dev: The deepx device on kernel
+  * @msg: User-space ioctl message buffer (recovery cmd payload)
+- * @ctx: File context (unused)
++ * @ctx: File context whose binding is pinned by the ioctl
++ * @epoch: Recovery epoch reserved by the caller
+  *
+  * Background: The DXRT_CMD_RECOVERY command triggers a full FW bootloader
+  * reboot (romcode → bootloader → FreeRTOS), not just an internal soft reset.
+@@ -2263,13 +2285,14 @@ static int dxrt_handle_rt_drv_info_sub(struct dxdev* dev, dxrt_message_t* msg, s
+  *   4. On success: kick the readiness worker and propagate state.
+  *
+  * Return: 0 on success (FW boot complete, PING ok)
+- *        -ETIMEDOUT if FW does not observably ack or does not finish reboot
++ *        -ETIMEDOUT if FW did not clear readiness in the ACK window
++ *        -EINPROGRESS if FW started rebooting and had not finished at timeout
+  */
+ #define DXRT_FW_CMD_ACK_WINDOW_MS   2000u
+ 
+ static int dxrt_wait_fw_reboot_complete(struct dxdev *dev,
+                                         dxrt_message_t *msg,
+-                                        struct dxrt_file_ctx *ctx)
++                                        struct dxrt_file_ctx *ctx, int epoch)
+ {
+     int num = dev->id;
+     unsigned long total_deadline;
+@@ -2278,12 +2301,14 @@ static int dxrt_wait_fw_reboot_complete(struct dxdev *dev,
+     bool ready = false;
+     int ret = 0;
+ 
+-    (void)ctx;
+-
+     /* Send recovery cmd as a one-shot notify (no ack wait).
+      * The ack will never come because FW will restart immediately. */
+     if (dev->msg) {
+         mutex_lock(&dev->msg_lock);
++        if (!dx_pcie_ready(ctx->binding) || atomic_read(&dev->recovery_epoch) != epoch) {
++            mutex_unlock(&dev->msg_lock);
++            return -EAGAIN;
++        }
+         if (msg->size > 0 && msg->size < sizeof(dxrt_device_message_t)) {
+             if (dxrt_copy_from_user_io(num, DXRT_MSG_DATA_ADDR(dev),
+                     (void __user *)msg->data, msg->size)) {
+@@ -2315,6 +2340,8 @@ static int dxrt_wait_fw_reboot_complete(struct dxdev *dev,
+ 
+     /* Phase A: observe MAILBOX_READY drop (FW acknowledged & started reboot). */
+     for (;;) {
++        if (!dx_pcie_ready(ctx->binding) || atomic_read(&dev->recovery_epoch) != epoch)
++            return -EAGAIN;
+         if (!dx_dlmsg_mailbox_ready(dev->dl)) {
+             saw_drop = true;
+             break;
+@@ -2339,6 +2366,8 @@ static int dxrt_wait_fw_reboot_complete(struct dxdev *dev,
+ 
+     /* Phase B: observe MAILBOX_READY return (FW finished reboot & re-published). */
+     for (;;) {
++        if (!dx_pcie_ready(ctx->binding) || atomic_read(&dev->recovery_epoch) != epoch)
++            return -EAGAIN;
+         if (dx_dlmsg_mailbox_ready(dev->dl)) {
+             ready = true;
+             break;
+@@ -2355,10 +2384,12 @@ post_wait:
+         /* The device memory window and DMA channel count are invariant
+          * across recovery.  Keep the cached values from the initial
+          * IDENTIFY and only re-check FW mailbox liveness before returning. */
+-        atomic_set(&dev->dev_state, DXRT_STATE_TRANSPORT_OK);
++        if (!dxrt_recovery_transition(dev, epoch, DXRT_STATE_RECOVERING,
++                                      DXRT_STATE_TRANSPORT_OK))
++            return -EAGAIN;
          dx_pcie_set_init_completed(num);
-         cancel_delayed_work(&dev->recovery_ready_work);
+-        cancel_delayed_work(&dev->recovery_ready_work);
 -        schedule_delayed_work(&dev->recovery_ready_work, 0);
 +        mod_delayed_work(system_freezable_power_efficient_wq,
 +                         &dev->recovery_ready_work, 0);
  
          /* Block until recovery_ready_work completes.  recovery_ready_work owns the
           * final dev_state transition (READY / FW_HANG / PERM_FAIL) and
-@@ -2407,6 +2428,10 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
+@@ -2366,6 +2397,8 @@ post_wait:
+          * and propagate it to the ioctl return value.  Step 9 in the
+          * caller will then refrain from overwriting the terminal state. */
+         flush_delayed_work(&dev->recovery_ready_work);
++        if (atomic_read(&dev->recovery_epoch) != epoch)
++            return -EAGAIN;
+ 
+         {
+             dxrt_dev_state_t final_state = atomic_read(&dev->dev_state);
+@@ -2411,7 +2444,7 @@ post_wait:
+          * invariant device property.  Keep the cache and rely on dev_state
+          * gating to block normal ioctls until recovery succeeds. */
+         dx_pcie_set_init_completed(num);
+-        ret = -ETIMEDOUT;
++        ret = saw_drop ? -EINPROGRESS : -ETIMEDOUT;
+     }
+ 
+     return ret;
+@@ -2433,9 +2466,9 @@ post_wait:
+ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct dxrt_file_ctx *ctx)
+ {
+     int ret = 0;
+-    int i, num = dev->id;
++    int i, epoch, num = dev->id;
+     dxrt_dev_state_t state;
+-    (void)ctx;
++    unsigned long flags;
+     if (dev->type == DX_STD) {
+         /* TODO */
+     } else {
+@@ -2471,10 +2504,12 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
+         pr_info(MODULE_NAME "%d: %s: starting recovery\n", num, __func__);
+ 
+         mutex_lock(&dev->recovery_mutex);
++        spin_lock_irqsave(&dev->recovery_state_lock, flags);
+ 
+         state = atomic_read(&dev->dev_state);
+         if (state == DXRT_STATE_RECOVERING ||
+             state == DXRT_STATE_TRANSPORT_OK) {
++            spin_unlock_irqrestore(&dev->recovery_state_lock, flags);
+             mutex_unlock(&dev->recovery_mutex);
+             return -EAGAIN;
+         }
+@@ -2486,7 +2521,8 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
+         /* 1. Set recovering flag early — blocks new requests
+          *    and enables waiter threads to detect recovery wakeup */
+         atomic_set(&dev->recovering, 1);
+-        atomic_inc(&dev->recovery_epoch);
++        epoch = atomic_inc_return(&dev->recovery_epoch);
++        spin_unlock_irqrestore(&dev->recovery_state_lock, flags);
+ 
+         /* 2. Clear scheduler queue list */
+         clear_queue_list(dev);
+@@ -2495,6 +2531,10 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
           *    Returns: 0 = success, 1 = PCIe SBR performed (FW was reset),
           *             <0 = error */
          ret = dx_pcie_reset_dma_channels(num);
@@ -2541,11 +2836,269 @@ index 73dea38..63af7dd 100644
          if (ret < 0)
              pr_warn(MODULE_NAME "%d: %s: DMA channel reset error (%d)\n",
                  num, __func__, ret);
+@@ -2576,28 +2616,24 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
+ 
+             ret = 0;
+         } else if (ret == 0) {
+-            ret = dxrt_wait_fw_reboot_complete(dev, msg, ctx);
++            ret = dxrt_wait_fw_reboot_complete(dev, msg, ctx, epoch);
++
++            /* Keep a slow reboot fenced until the late watch sees it finish. */
++            if (ret == -ETIMEDOUT || ret == -EINPROGRESS) {
++                if (READ_ONCE(dxrt_late_ready_window_ms) &&
++                    dxrt_recovery_transition(dev, epoch, DXRT_STATE_RECOVERING,
++                                             DXRT_STATE_FW_HANG))
++                    dxrt_watch_late_ready(dev, epoch, ret == -ETIMEDOUT);
++                ret = -ETIMEDOUT;
++            }
+         }
+         /* else ret < 0: DMA reset failed, skip FW notify */
++        if (dx_pcie_detached(ctx->binding))
++            ret = -ENODEV;
+ 
+-        /* 9. Clear recovering flag — normal operation resumes.
+-         *
+-         * If step 8 went through dxrt_wait_fw_reboot_complete() and
+-         * recovery_ready_work ran, the work itself already set the terminal
+-         * dev_state (READY / FW_HANG / PERM_FAIL) and cleared
+-         * recovering=0.  Do NOT overwrite a terminal state here:
+-         * overriding FW_HANG/PERM_FAIL with READY would mask a real
+-         * failure and let userspace continue against a broken FW.
+-         * Only finalize state when we're still in a transition state
+-         * (RECOVERING / TRANSPORT_OK), e.g. when DMA reset failed early
+-         * or DLMSG wait timed out before recovery_ready_work was scheduled. */
+-        atomic_set(&dev->recovering, 0);
+-        state = atomic_read(&dev->dev_state);
+-        if (state == DXRT_STATE_RECOVERING ||
+-            state == DXRT_STATE_TRANSPORT_OK) {
+-            atomic_set(&dev->dev_state,
+-                ret == 0 ? DXRT_STATE_READY : DXRT_STATE_WAITING_USER);
+-        }
++        /* The readiness worker owns TRANSPORT_OK and its final state. */
++        dxrt_recovery_transition(dev, epoch, DXRT_STATE_RECOVERING,
++            ret == 0 ? DXRT_STATE_READY : DXRT_STATE_WAITING_USER);
+ 
+         /* Wake up event and response waiters that are blocking on
+          * !recovering.  Step 7 above wakes them while recovering is
+@@ -2726,4 +2762,4 @@ dxrt_message_handler message_handler[] = {
+     [DXRT_CMD_PCIE]                 = dxrt_msg_general,
+     [DXRT_CMD_REGISTER_BUFFER]      = dxrt_register_buffer,
+     [DXRT_CMD_UNREGISTER_BUFFER]    = dxrt_unregister_buffer,
+-};
+\ No newline at end of file
++};
 diff --git a/modules/rt/dxrt_drv_recovery.c b/modules/rt/dxrt_drv_recovery.c
-index 853e774..27cc126 100644
+index 46f3ce4..e01164a 100644
 --- a/modules/rt/dxrt_drv_recovery.c
 +++ b/modules/rt/dxrt_drv_recovery.c
-@@ -374,7 +374,8 @@ void dxrt_link_event_notify(u32 dev_id, dx_pcie_link_event_t ev, void *data)
+@@ -126,7 +126,7 @@ uint32_t reason)
+  * Invoked on each recovery failure.  Returns true when the device
+  * just entered PERM_FAIL (caller should stop retrying).
+  */
+-static bool perm_fail_check(struct dxdev *dev)
++static bool perm_fail_check(struct dxdev *dev, int epoch)
+ {
+     unsigned long now = jiffies;
+     unsigned long window = msecs_to_jiffies(dxrt_perm_fail_window_ms);
+@@ -138,7 +138,9 @@ static bool perm_fail_check(struct dxdev *dev)
+     dev->perm_fail_count_in_window++;
+ 
+     if (dev->perm_fail_count_in_window >= dxrt_perm_fail_max_retries) {
+-        atomic_set(&dev->dev_state, DXRT_STATE_PERM_FAIL);
++        if (!dxrt_recovery_transition(dev, epoch, DXRT_STATE_FW_HANG,
++                                      DXRT_STATE_PERM_FAIL))
++            return true;
+         pr_err(MODULE_NAME "%d: PERM_FAIL — %u recoveries in %u ms\n",
+                 dev->id,
+                 dev->perm_fail_count_in_window,
+@@ -150,7 +152,48 @@ static bool perm_fail_check(struct dxdev *dev)
+     return false;
+ }
+ 
+-static int dxrt_wait_fw_reboot_mailbox_cycle(struct dxdev *dev,
++bool dxrt_recovery_transition(struct dxdev *dev, int epoch,
++                              dxrt_dev_state_t from, dxrt_dev_state_t to)
++{
++    unsigned long flags;
++    bool changed;
++
++    spin_lock_irqsave(&dev->recovery_state_lock, flags);
++    changed = atomic_read(&dev->recovery_epoch) == epoch &&
++              atomic_read(&dev->dev_state) == from;
++    if (changed) {
++        if (to != DXRT_STATE_TRANSPORT_OK)
++            atomic_set(&dev->recovering, 0);
++        smp_mb();
++        atomic_set(&dev->dev_state, to);
++    }
++    spin_unlock_irqrestore(&dev->recovery_state_lock, flags);
++    return changed;
++}
++
++static bool dxrt_readiness_active(struct dxdev *dev, struct dw_edma *dw, int epoch)
++{
++    return dx_pcie_ready(dw) && atomic_read(&dev->recovery_epoch) == epoch &&
++           atomic_read(&dev->dev_state) == DXRT_STATE_TRANSPORT_OK;
++}
++
++static int dxrt_wait_transport_mailbox(struct dxdev *dev, struct dw_edma *dw,
++                                      int epoch)
++{
++    unsigned long deadline = jiffies + msecs_to_jiffies(dxrt_dlmsg_ready_timeout_ms);
++
++    while (dxrt_readiness_active(dev, dw, epoch)) {
++        if (dx_dlmsg_mailbox_ready(dev->dl))
++            return 0;
++        if (time_after_eq(jiffies, deadline))
++            return -ETIMEDOUT;
++        if (msleep_interruptible(20))
++            return -EAGAIN;
++    }
++    return -EAGAIN;
++}
++
++static int dxrt_wait_fw_reboot_mailbox_cycle(struct dxdev *dev, struct dw_edma *dw,
+                                              int start_epoch,
+                                              const char *tag)
+ {
+@@ -172,8 +215,7 @@ static int dxrt_wait_fw_reboot_mailbox_cycle(struct dxdev *dev,
+             dxrt_fw_reboot_ready_timeout_ms);
+ 
+     for (;;) {
+-        if (atomic_read(&dev->recovery_epoch) != start_epoch ||
+-            atomic_read(&dev->dev_state) != DXRT_STATE_TRANSPORT_OK)
++        if (!dxrt_readiness_active(dev, dw, start_epoch))
+             return -EAGAIN;
+         if (!dx_dlmsg_mailbox_ready(dev->dl)) {
+             saw_drop = true;
+@@ -197,8 +239,7 @@ static int dxrt_wait_fw_reboot_mailbox_cycle(struct dxdev *dev,
+             dev->id, tag);
+ 
+     for (;;) {
+-        if (atomic_read(&dev->recovery_epoch) != start_epoch ||
+-            atomic_read(&dev->dev_state) != DXRT_STATE_TRANSPORT_OK)
++        if (!dxrt_readiness_active(dev, dw, start_epoch))
+             return -EAGAIN;
+         if (dx_dlmsg_mailbox_ready(dev->dl))
+             return 0;
+@@ -230,7 +271,7 @@ static int dxrt_wait_fw_reboot_mailbox_cycle(struct dxdev *dev,
+  * Return: 0 after the settle window elapsed, -EAGAIN if the recovery
+  *         epoch/state changed underneath us.
+  */
+-static int dxrt_wait_fw_reboot_legacy_settle(struct dxdev *dev,
++static int dxrt_wait_fw_reboot_legacy_settle(struct dxdev *dev, struct dw_edma *dw,
+                                              int start_epoch,
+                                              const char *tag)
+ {
+@@ -242,8 +283,7 @@ static int dxrt_wait_fw_reboot_legacy_settle(struct dxdev *dev,
+             dev->id, tag, dxrt_dlmsg_ready_timeout_ms);
+ 
+     for (;;) {
+-        if (atomic_read(&dev->recovery_epoch) != start_epoch ||
+-            atomic_read(&dev->dev_state) != DXRT_STATE_TRANSPORT_OK)
++        if (!dxrt_readiness_active(dev, dw, start_epoch))
+             return -EAGAIN;
+         if (time_after_eq(jiffies, deadline))
+             return 0;
+@@ -262,8 +302,8 @@ static int dxrt_wait_fw_reboot_legacy_settle(struct dxdev *dev,
+  */
+ static atomic_t dxrt_ping_seq_gen = ATOMIC_INIT(0);
+ 
+-static int fw_ping_probe(struct dxdev *dev, unsigned int timeout_ms,
+-                         int start_epoch)
++static int fw_ping_probe(struct dxdev *dev, struct dw_edma *dw,
++                         unsigned int timeout_ms, int start_epoch)
+ {
+     unsigned long deadline;
+     dx_pcie_ping_req_t  req = {0};
+@@ -274,8 +314,7 @@ static int fw_ping_probe(struct dxdev *dev, unsigned int timeout_ms,
+     if (!dev || !dev->msg)
+         return -ENODEV;
+ 
+-    if (atomic_read(&dev->recovery_epoch) != start_epoch ||
+-        atomic_read(&dev->dev_state) != DXRT_STATE_TRANSPORT_OK)
++    if (!dxrt_readiness_active(dev, dw, start_epoch))
+         return -EAGAIN;
+ 
+     seq = (u32)atomic_inc_return(&dxrt_ping_seq_gen);
+@@ -284,8 +323,7 @@ static int fw_ping_probe(struct dxdev *dev, unsigned int timeout_ms,
+ 
+     mutex_lock(&dev->msg_lock);
+ 
+-    if (atomic_read(&dev->recovery_epoch) != start_epoch ||
+-        atomic_read(&dev->dev_state) != DXRT_STATE_TRANSPORT_OK) {
++    if (!dxrt_readiness_active(dev, dw, start_epoch)) {
+         mutex_unlock(&dev->msg_lock);
+         return -EAGAIN;
+     }
+@@ -300,13 +338,13 @@ static int fw_ping_probe(struct dxdev *dev, unsigned int timeout_ms,
+ 
+     deadline = jiffies + msecs_to_jiffies(timeout_ms);
+     while (time_before(jiffies, deadline)) {
+-        u32 ack = dx_read32(dev->msg, dxrt_device_message_t, ack);
++        u32 ack;
+ 
+-        if (atomic_read(&dev->recovery_epoch) != start_epoch ||
+-            atomic_read(&dev->dev_state) != DXRT_STATE_TRANSPORT_OK) {
++        if (!dxrt_readiness_active(dev, dw, start_epoch)) {
+             ret = -EAGAIN;
+             break;
+         }
++        ack = dx_read32(dev->msg, dxrt_device_message_t, ack);
+         if (ack == (u32)~0u) { ret = -ENODEV; break; }
+         if (ack == 1)        { ret = 0;       break; }
+         usleep_range(500, 1000);
+@@ -353,14 +391,14 @@ static int fw_ping_probe(struct dxdev *dev, unsigned int timeout_ms,
+  * would read this ack as its own, get no reply data, and the FW would then
+  * skip it because its ack is already set.  The FW acks unknown sub-commands
+  * too, so a FW without stable-check costs one round trip.  No ERR_FW_TIMEOUT
+- * event on timeout: recovery is already done and the FW has passed PING.
++ * event on timeout: the FW has already passed PING.
+  */
+-static void fw_send_stable_check(struct dxdev *dev)
++static void fw_send_stable_check(struct dxdev *dev, struct dw_edma *dw, int epoch)
+ {
+     unsigned long deadline;
+     int ret = -ETIMEDOUT;
+ 
+-    if (!dev || !dev->msg)
++    if (!dev->msg || !dxrt_readiness_active(dev, dw, epoch))
+         return;
+ 
+     if (!dx_dlmsg_mailbox_ready(dev->dl)) {
+@@ -370,6 +408,10 @@ static void fw_send_stable_check(struct dxdev *dev)
+     }
+ 
+     mutex_lock(&dev->msg_lock);
++    if (!dxrt_readiness_active(dev, dw, epoch) || !dx_dlmsg_mailbox_ready(dev->dl)) {
++        mutex_unlock(&dev->msg_lock);
++        return;
++    }
+ 
+     dx_write32(dev->msg, dxrt_device_message_t, size, 0);
+     dx_write32(dev->msg, dxrt_device_message_t, cmd, DXRT_CMD_PCIE);
+@@ -380,8 +422,13 @@ static void fw_send_stable_check(struct dxdev *dev)
+ 
+     deadline = jiffies + msecs_to_jiffies(DXRT_STABLE_CHECK_ACK_TIMEOUT_MS);
+     while (time_before(jiffies, deadline)) {
+-        u32 ack = dx_read32(dev->msg, dxrt_device_message_t, ack);
++        u32 ack;
+ 
++        if (!dxrt_readiness_active(dev, dw, epoch)) {
++            ret = -EAGAIN;
++            break;
++        }
++        ack = dx_read32(dev->msg, dxrt_device_message_t, ack);
+         if (ack == (u32)~0u) { ret = -ENODEV; break; }
+         if (ack == 1)        { ret = 0;       break; }
+         usleep_range(1000, 1500);
+@@ -403,12 +450,14 @@ static void fw_send_stable_check(struct dxdev *dev)
+ void dxrt_link_event_notify(u32 dev_id, dx_pcie_link_event_t ev, void *data)
+ {
+     struct dxdev *dev = (struct dxdev *)data;
++    unsigned long flags;
+     int i;
+ 
      if (!dev || dev->type == DX_STD)
          return;
  
@@ -2555,44 +3108,405 @@ index 853e774..27cc126 100644
          pr_warn_ratelimited(MODULE_NAME "%d: ignoring link event %d in PERM_FAIL\n",
              dev_id, ev);
          return;
-@@ -385,7 +386,8 @@ void dxrt_link_event_notify(u32 dev_id, dx_pcie_link_event_t ev, void *data)
+@@ -419,13 +468,16 @@ void dxrt_link_event_notify(u32 dev_id, dx_pcie_link_event_t ev, void *data)
          pr_info(MODULE_NAME "%d: link-down — blocking ioctls, waking waiters\n",
              dev_id);
  
 -        atomic_set(&dev->dev_state, DXRT_STATE_RECOVERING);
++        spin_lock_irqsave(&dev->recovery_state_lock, flags);
 +        if (atomic_read(&dev->dev_state) != DXRT_STATE_PERM_FAIL)
 +            atomic_set(&dev->dev_state, DXRT_STATE_RECOVERING);
          atomic_set(&dev->last_recovery_reason,
              DX_RECOVERY_REASON_LINK_FLAP);
  
-@@ -436,7 +438,8 @@ void dxrt_link_event_notify(u32 dev_id, dx_pcie_link_event_t ev, void *data)
+         atomic_set(&dev->recovering, 1);
+         atomic_inc(&dev->recovery_epoch);
+         smp_mb();
++        spin_unlock_irqrestore(&dev->recovery_state_lock, flags);
+ 
+         cancel_delayed_work(&dev->recovery_ready_work);
+ 
+@@ -469,8 +521,13 @@ void dxrt_link_event_notify(u32 dev_id, dx_pcie_link_event_t ev, void *data)
+ 
          dx_pcie_set_init_completed(dev_id);
  
-         atomic_set(&dev->dev_state, DXRT_STATE_TRANSPORT_OK);
+-        atomic_set(&dev->dev_state, DXRT_STATE_TRANSPORT_OK);
 -        schedule_delayed_work(&dev->recovery_ready_work, 0);
-+        mod_delayed_work(system_freezable_power_efficient_wq,
-+                         &dev->recovery_ready_work, 0);
++        spin_lock_irqsave(&dev->recovery_state_lock, flags);
++        if (atomic_read(&dev->dev_state) != DXRT_STATE_PERM_FAIL) {
++            atomic_set(&dev->dev_state, DXRT_STATE_TRANSPORT_OK);
++            mod_delayed_work(system_freezable_power_efficient_wq,
++                             &dev->recovery_ready_work, 0);
++        }
++        spin_unlock_irqrestore(&dev->recovery_state_lock, flags);
          break;
  
      default:
-@@ -516,7 +519,8 @@ static void dxrt_kick_fw_reboot_recovery(struct dxdev *dev, uint32_t reason,
+@@ -508,15 +565,18 @@ void dxrt_link_event_notify(u32 dev_id, dx_pcie_link_event_t ev, void *data)
+ static void dxrt_kick_fw_reboot_recovery(struct dxdev *dev, uint32_t reason,
+                                          const char *tag)
+ {
++    unsigned long flags;
+     u32 dev_id;
+-    int i;
++    int epoch, i;
+ 
+     if (!dev || dev->type == DX_STD)
+         return;
+ 
+     dev_id = dev->id;
+ 
++    spin_lock_irqsave(&dev->recovery_state_lock, flags);
+     if (atomic_read(&dev->dev_state) == DXRT_STATE_PERM_FAIL) {
++        spin_unlock_irqrestore(&dev->recovery_state_lock, flags);
+         pr_warn_ratelimited(MODULE_NAME "%d: %s kick ignored in PERM_FAIL\n",
+             dev_id, tag);
+         return;
+@@ -529,8 +589,8 @@ static void dxrt_kick_fw_reboot_recovery(struct dxdev *dev, uint32_t reason,
+     atomic_set(&dev->dev_state, DXRT_STATE_RECOVERING);
+     atomic_set(&dev->last_recovery_reason, reason);
+     atomic_set(&dev->recovering, 1);
+-    atomic_inc(&dev->recovery_epoch);
+-    smp_mb();
++    epoch = atomic_inc_return(&dev->recovery_epoch);
++    spin_unlock_irqrestore(&dev->recovery_state_lock, flags);
+ 
+     cancel_delayed_work(&dev->recovery_ready_work);
+ 
+@@ -549,8 +609,10 @@ static void dxrt_kick_fw_reboot_recovery(struct dxdev *dev, uint32_t reason,
+     /* ----- FW reboot observation phase ----- */
      dx_pcie_set_init_completed(dev_id);
  
-     atomic_set(&dev->dev_state, DXRT_STATE_TRANSPORT_OK);
+-    atomic_set(&dev->dev_state, DXRT_STATE_TRANSPORT_OK);
 -    schedule_delayed_work(&dev->recovery_ready_work, 0);
-+    mod_delayed_work(system_freezable_power_efficient_wq,
++    if (dxrt_recovery_transition(dev, epoch, DXRT_STATE_RECOVERING,
++                                 DXRT_STATE_TRANSPORT_OK))
++        mod_delayed_work(system_freezable_power_efficient_wq,
 +                         &dev->recovery_ready_work, 0);
  }
  
  void dxrt_kick_cpu_reset_recovery(struct dxdev *dev)
-@@ -564,8 +568,9 @@ void dxrt_recovery_ready_work_fn(struct work_struct *work)
-     int start_epoch;
-     int ret;
-     bool skip_ping = false;
+@@ -590,94 +652,84 @@ void dxrt_kick_fw_update_recovery_nodlmsg(struct dxdev *dev)
+ /* Late readiness watch                                               */
+ /* ------------------------------------------------------------------ */
+ 
+-/*
+- * DLMSG area for paths outside an ioctl (sysfs, the late watch). dev->dl is
+- * only refreshed by an ioctl or LINK_EV_UP, and a dx_dma unbind / hot-unplug
+- * unmaps the BAR without LINK_EV_DOWN: look it up in dx_dma's device list,
+- * which drops the device before its BARs go away (NULL once it is gone).
+- */
+-static dx_download_msg __iomem *dxrt_dl_area_live(struct dxdev *dev)
+-{
+-    if (!dev->dl)
+-        return NULL;
+-    return (dx_download_msg __iomem *)dx_pcie_get_dl_area(dev->id);
+-}
+-
+ #define DXRT_LATE_READY_POLL_MS      1000u
+ #define DXRT_LATE_READY_DROP_POLL_MS 20u   /* a warm reboot can take < 1 s */
+ 
+ /*
+- * A readiness timeout only means the FW was slower than the wait (e.g. boot2nd
+- * retraining LPDDR), not that it is dead.  Keep polling DLMSG from FW_HANG and
+- * re-run the readiness probe once the FW publishes MAILBOX_READY, so the
+- * device comes back without a driver reload.  If the reboot was never seen
+- * starting, MAILBOX_READY may still belong to the old image: wait for it to
+- * drop first.  Any new recovery bumps the epoch or leaves FW_HANG, which ends
+- * the watch.
++ * Pin the live binding for each poll. In FW_HANG a set MAILBOX_READY may
++ * belong to the old image until we see it drop. A new recovery epoch
++ * invalidates the watch even when it is already running.
+  */
+ static void dxrt_late_ready_work_fn(struct work_struct *work)
+ {
+     struct dxdev *dev = container_of(to_delayed_work(work),
+         struct dxdev, late_ready_work);
++    struct dw_edma *dw __free(dx_pcie_io) = dx_pcie_io_begin(dev->id, NULL);
+     dx_download_msg __iomem *dl;
++    unsigned long flags;
+     bool ready;
++    int epoch;
+ 
+-    if (atomic_read(&dev->recovery_epoch) != dev->late_ready_epoch ||
+-        atomic_read(&dev->dev_state) != DXRT_STATE_FW_HANG)
++    if (!dw || !dx_pcie_ready(dw))
+         return;
+-    dl = dxrt_dl_area_live(dev);
+-    if (!dl) {
+-        pr_info(MODULE_NAME "%d: late FW boot watch stopped: device gone\n", dev->id);
++    epoch = atomic_read(&dev->recovery_epoch);
++    dl = dx_pcie_get_dl_area(dev->id);
++    if (!dl || atomic_read(&dev->dev_state) != DXRT_STATE_FW_HANG)
+         return;
+-    }
+-
+     ready = dx_dlmsg_mailbox_ready(dl);
+-    if (!ready && dev->late_need_drop) {
+-        pr_info(MODULE_NAME "%d: late FW reboot started (MAILBOX_READY cleared)\n",
+-                dev->id);
++
++    spin_lock_irqsave(&dev->recovery_state_lock, flags);
++    if (atomic_read(&dev->recovery_epoch) != epoch ||
++        dev->late_ready_epoch != epoch ||
++        atomic_read(&dev->dev_state) != DXRT_STATE_FW_HANG)
++        goto unlock;
++
++    if (!ready)
+         dev->late_need_drop = false;
+-    }
+ 
+     if (!ready || dev->late_need_drop) {
+         if (time_before(jiffies, dev->late_ready_deadline)) {
+-            schedule_delayed_work(&dev->late_ready_work,
+-                msecs_to_jiffies(dev->late_need_drop ?
++            queue_delayed_work(system_freezable_power_efficient_wq,
++                &dev->late_ready_work, msecs_to_jiffies(dev->late_need_drop ?
+                     DXRT_LATE_READY_DROP_POLL_MS : DXRT_LATE_READY_POLL_MS));
+-            return;
++        } else {
++            pr_err(MODULE_NAME "%d: late FW boot watch timed out\n", dev->id);
+         }
+-        pr_err(MODULE_NAME "%d: FW did not %s %ums after the readiness "
+-               "timeout; giving up\n",
+-               dev->id, dev->late_need_drop ? "reboot" : "turn mailbox-ready",
+-               dxrt_late_ready_window_ms);
+-        dx_dlmsg_log_state(dl, dev->id, "late_ready");
+-        return;
++        goto unlock;
+     }
+ 
+-    if (atomic_cmpxchg(&dev->dev_state, DXRT_STATE_FW_HANG,
+-                       DXRT_STATE_TRANSPORT_OK) != DXRT_STATE_FW_HANG)
+-        return;
+-
+-    pr_info(MODULE_NAME "%d: FW turned mailbox-ready after the readiness "
+-            "timeout (ready_flags=0x%x); re-probing\n",
+-            dev->id, dx_dlmsg_ready_flags(dl));
+-    /* The queued FW_HANG is stale now; a restarted dxrtd treats it as fatal. */
++    /* Clear the stale FW_HANG event before allowing another recovery. */
+     dx_pcie_clear_event_response(dev->id);
+-    WRITE_ONCE(dev->late_ready, true);
+-    schedule_delayed_work(&dev->recovery_ready_work, 0);
++    dev->late_ready = true;
++    atomic_set(&dev->dev_state, DXRT_STATE_TRANSPORT_OK);
++    mod_delayed_work(system_freezable_power_efficient_wq,
++                     &dev->recovery_ready_work, 0);
++    pr_info(MODULE_NAME "%d: FW turned mailbox-ready after timeout; re-probing\n",
++            dev->id);
++unlock:
++    spin_unlock_irqrestore(&dev->recovery_state_lock, flags);
+ }
+ 
+-static void dxrt_watch_late_ready(struct dxdev *dev, int epoch, bool need_drop)
++void dxrt_watch_late_ready(struct dxdev *dev, int epoch, bool need_drop)
+ {
+-    if (!dev->dl || !dxrt_late_ready_window_ms)
++    unsigned int window = READ_ONCE(dxrt_late_ready_window_ms);
++    unsigned long flags;
++
++    if (!dev->dl || !window)
+         return;
+ 
+-    dev->late_ready_epoch = epoch;
+-    dev->late_need_drop = need_drop;
+-    dev->late_ready_deadline = jiffies +
+-        msecs_to_jiffies(dxrt_late_ready_window_ms);
+-    pr_info(MODULE_NAME "%d: watching DLMSG for a late FW boot (up to %ums)\n",
+-            dev->id, dxrt_late_ready_window_ms);
+-    schedule_delayed_work(&dev->late_ready_work, 0);
++    spin_lock_irqsave(&dev->recovery_state_lock, flags);
++    if (atomic_read(&dev->recovery_epoch) == epoch &&
++        atomic_read(&dev->dev_state) == DXRT_STATE_FW_HANG) {
++        dev->late_ready = false;
++        dev->late_ready_epoch = epoch;
++        dev->late_need_drop = need_drop;
++        dev->late_ready_deadline = jiffies + msecs_to_jiffies(window);
++        mod_delayed_work(system_freezable_power_efficient_wq, &dev->late_ready_work, 0);
++        pr_info(MODULE_NAME "%d: watching DLMSG for a late FW boot (up to %ums)\n",
++                dev->id, window);
++    }
++    spin_unlock_irqrestore(&dev->recovery_state_lock, flags);
+ }
+ 
+ /* ------------------------------------------------------------------ */
+@@ -695,21 +747,25 @@ void dxrt_recovery_ready_work_fn(struct work_struct *work)
+     bool late;
+     bool watch_late = false;
+     bool late_need_drop = false;
++    unsigned long flags;
 +    struct dw_edma *dw __free(dx_pcie_io) = dx_pcie_io_begin(dev->id, NULL);
  
 -    if (!dev)
+-        return;
+-    if (atomic_read(&dev->dev_state) == DXRT_STATE_PERM_FAIL)
++    if (!dw)
+         return;
+-    start_epoch = atomic_read(&dev->recovery_epoch);
+ 
++    spin_lock_irqsave(&dev->recovery_state_lock, flags);
++    start_epoch = atomic_read(&dev->recovery_epoch);
+     /* Set by the late watch, which already saw this epoch's reboot finish. */
+-    late = READ_ONCE(dev->late_ready) && dev->late_ready_epoch == start_epoch;
+-    WRITE_ONCE(dev->late_ready, false);
++    late = dev->late_ready && dev->late_ready_epoch == start_epoch;
++    dev->late_ready = false;
++    spin_unlock_irqrestore(&dev->recovery_state_lock, flags);
+ 
+-    if (atomic_read(&dev->recovery_epoch) != start_epoch ||
+-        atomic_read(&dev->dev_state) != DXRT_STATE_TRANSPORT_OK)
++    if (!dxrt_readiness_active(dev, dw, start_epoch))
+         return;
+ 
++    /* A delayed probe may have been queued before this binding was published. */
++    dxrt_bind_pcie_resources(dev, false);
++
+     /*
+      * Step 1 (passive): wait for RTOS to publish DLMSG mailbox-ready.
+      * CPU reset and FW update are special: the link stays up and FW acks before
+@@ -730,7 +786,7 @@ void dxrt_recovery_ready_work_fn(struct work_struct *work)
+              * never answer it).  The normal IDENTIFY path has no readiness
+              * gate, so user-space recovers once the old RTOS is back up.
+              */
+-            ret = dxrt_wait_fw_reboot_legacy_settle(dev, start_epoch,
++            ret = dxrt_wait_fw_reboot_legacy_settle(dev, dw, start_epoch,
+                                                     reason_str(reason));
+             if (ret == -EAGAIN)
+                 return;
+@@ -740,7 +796,7 @@ void dxrt_recovery_ready_work_fn(struct work_struct *work)
+         } else {
+             if ((reason == DX_RECOVERY_REASON_CPU_RESET ||
+                  reason == DX_RECOVERY_REASON_FW_UPDATE) && !late) {
+-                ret = dxrt_wait_fw_reboot_mailbox_cycle(dev, start_epoch,
++                ret = dxrt_wait_fw_reboot_mailbox_cycle(dev, dw, start_epoch,
+                                                         reason_str(reason));
+                 if (ret == -EAGAIN)
+                     return;
+@@ -752,12 +808,10 @@ void dxrt_recovery_ready_work_fn(struct work_struct *work)
+                     goto fw_hang;
+                 }
+             } else {
+-                bool ready = dx_dlmsg_wait_mailbox_ready(dev->dl,
+-                                                         dxrt_dlmsg_ready_timeout_ms);
+-                if (atomic_read(&dev->recovery_epoch) != start_epoch ||
+-                    atomic_read(&dev->dev_state) != DXRT_STATE_TRANSPORT_OK)
++                ret = dxrt_wait_transport_mailbox(dev, dw, start_epoch);
++                if (ret == -EAGAIN)
+                     return;
+-                if (!ready) {
++                if (ret) {
+                     pr_warn(MODULE_NAME "%d: DLMSG not mailbox-ready within %ums "
+                             "(bt_step=%d ready_flags=0x%x)\n",
+                             dev->id, dxrt_dlmsg_ready_timeout_ms,
+@@ -776,9 +830,8 @@ void dxrt_recovery_ready_work_fn(struct work_struct *work)
+      * Skipped for legacy FW (< 2.7.0), which does not implement PING/PONG;
+      * its reboot was covered by the fixed settle window above. */
+     if (!skip_ping) {
+-        ret = fw_ping_probe(dev, dxrt_ping_timeout_ms, start_epoch);
+-        if (atomic_read(&dev->recovery_epoch) != start_epoch ||
+-            atomic_read(&dev->dev_state) != DXRT_STATE_TRANSPORT_OK)
++        ret = fw_ping_probe(dev, dw, dxrt_ping_timeout_ms, start_epoch);
++        if (!dxrt_readiness_active(dev, dw, start_epoch))
+             return;
+         if (ret != 0) {
+             atomic_inc(&dev->recovery_fail_count);
+@@ -788,24 +841,22 @@ void dxrt_recovery_ready_work_fn(struct work_struct *work)
+         }
+     }
+ 
+-    if (atomic_read(&dev->recovery_epoch) != start_epoch ||
+-        atomic_read(&dev->dev_state) != DXRT_STATE_TRANSPORT_OK)
++    /* Keep normal mailbox traffic gated until the stable-check has
++     * released msg_lock. No queue mutex is held across that wait.
++     */
++    fw_send_stable_check(dev, dw, start_epoch);
++    if (!dxrt_readiness_active(dev, dw, start_epoch) ||
++        !dxrt_recovery_transition(dev, start_epoch, DXRT_STATE_TRANSPORT_OK,
++                                  DXRT_STATE_READY))
+         return;
+ 
+     atomic_inc(&dev->recovery_count);
+     WRITE_ONCE(dev->last_recovery_jiffies, (u64)jiffies);
+ 
+-    atomic_set(&dev->recovering, 0);
+-    smp_mb();
+-    atomic_set(&dev->dev_state, DXRT_STATE_READY);
+-
+     for (ch = 0; ch <= MAX_PCIE_CH_NUM; ch++)
+         wake_up_interruptible(&dev->response_wq[ch]);
+     wake_up_interruptible(&dev->event_wq);
+ 
+-    /* EP was rebooted or re-linked; re-arm its stability window. */
+-    fw_send_stable_check(dev);
+-
+     emit_recovery_event(dev, DX_RECOVERY_DONE,
+         atomic_read(&dev->last_recovery_reason));
+     pr_info(MODULE_NAME "%d: recovery DONE (count=%u, reason=%s, mem=0x%llx/0x%llx, dma_ch=%u)\n",
+@@ -818,9 +869,10 @@ void dxrt_recovery_ready_work_fn(struct work_struct *work)
+     return;
+ 
+ fw_hang:
+-    atomic_set(&dev->dev_state, DXRT_STATE_FW_HANG);
+-    atomic_set(&dev->recovering, 0);
+-    smp_mb();
++    if (!dxrt_readiness_active(dev, dw, start_epoch) ||
++        !dxrt_recovery_transition(dev, start_epoch, DXRT_STATE_TRANSPORT_OK,
++                                  DXRT_STATE_FW_HANG))
++        return;
+     dxrt_clear_all_pending(dev);
+     for (ch = 0; ch <= MAX_PCIE_CH_NUM; ch++)
+         wake_up_interruptible(&dev->response_wq[ch]);
+@@ -828,7 +880,7 @@ fw_hang:
+     emit_recovery_event(dev, DX_RECOVERY_FW_HANG,
+         atomic_read(&dev->last_recovery_reason));
+ 
+-    if (perm_fail_check(dev))
++    if (perm_fail_check(dev, start_epoch))
+         return;
+     if (watch_late)
+         dxrt_watch_late_ready(dev, start_epoch, late_need_drop);
+@@ -956,14 +1008,18 @@ static ssize_t fw_v1_host_show(struct device *d, struct device_attribute *a,
+                                char *buf)
+ {
+     struct dxdev *dev = dev_to_dxdev(d);
++    struct dw_edma *dw __free(dx_pcie_io) = NULL;
+     dx_download_msg __iomem *dl;
+     u32 flags;
+ 
+     (void)a;
+     if (!dev)
+         return -ENODEV;
+-    dl = dxrt_dl_area_live(dev);
+-    if (!dl || !dx_dlmsg_rtos_up(dl))
++    dw = dx_pcie_io_begin(dev->id, NULL);
 +    if (!dw || !dx_pcie_ready(dw))
-         return;
-     if (atomic_read(&dev->dev_state) == DXRT_STATE_PERM_FAIL)
-         return;
++        return sysfs_emit(buf, "unknown\n");
++    dl = dx_pcie_get_dl_area(dev->id);
++    if (!dx_dlmsg_rtos_up(dl))
+         return sysfs_emit(buf, "unknown\n");
+     flags = dx_dlmsg_ready_flags(dl);
+     if (flags == U32_MAX || !(flags & DX_DLMSG_READY_QUEUE_V2))
+@@ -998,19 +1054,16 @@ void dxrt_recovery_state_init(struct dxdev *dev)
+     WRITE_ONCE(dev->last_recovery_jiffies, 0ULL);
+     dev->perm_fail_window_start = jiffies;
+     dev->perm_fail_count_in_window = 0;
++    spin_lock_init(&dev->recovery_state_lock);
+     INIT_DELAYED_WORK(&dev->recovery_ready_work, dxrt_recovery_ready_work_fn);
+     INIT_DELAYED_WORK(&dev->late_ready_work, dxrt_late_ready_work_fn);
+ }
+ 
+ void dxrt_recovery_state_deinit(struct dxdev *dev)
+ {
+-    bool late, ready;
+-
+-    /* Each work can queue the other while it runs: repeat until neither was pending. */
+-    do {
+-        late = cancel_delayed_work_sync(&dev->late_ready_work);
+-        ready = cancel_delayed_work_sync(&dev->recovery_ready_work);
+-    } while (late || ready);
++    /* The workers can queue each other, including while teardown waits. */
++    disable_delayed_work_sync(&dev->late_ready_work);
++    disable_delayed_work_sync(&dev->recovery_ready_work);
+ }
+ 
+ int dxrt_sysfs_attach(struct dxdev *dev)

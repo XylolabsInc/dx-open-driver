@@ -7,7 +7,7 @@ OUT ?= /tmp/dxm1-open-build
 
 help:
 	@echo "dx-open-driver targets:"
-	@echo "  make install              Install dxm1-open DKMS driver (auto-fetches upstream v2.7.0 if DX_SOURCE unset)"
+	@echo "  make install              Install dxm1-open DKMS driver (auto-fetches upstream v2.7.1 if DX_SOURCE unset)"
 	@echo "  make install-thunderbolt  Install DKMS driver and Thunderbolt/USB4 udev rules"
 	@echo "  make build                Build dx_dma.ko and dxrt_driver.ko into OUT=$(OUT)"
 	@echo "  make status               Print DKMS, module, and /dev/dxrt* status"

@@ -85,6 +85,17 @@ static void probe_publish(struct dw_edma *dw)
                          "dx_pcie_get_request_queue", "dx_notify_addr", "dx_fast_notify")
     yield from functions(rt / "dxrt_drv_cdev.c", "dxrt_dev_open")
 
+    rt_message = rt / "dxrt_drv_message.c"
+    fast = rt / "dxrt_fast.inc"
+    yield section(rt_message.read_text(), "enum {\n    DXRT_QUEUE_PROTO_V1", "u32 dxrt_queue_proto_current")
+    yield from functions(rt_message, "dxrt_dev_state_errno", "dxrt_queue_proto_current",
+                         "dxrt_fw_offers_queue_v2", "dxrt_queue_proto",
+                         "dxrt_npu_run_requset_acc")
+    yield from functions(fast, "fast_require_v1")
+    # Compile the mmap admission checks without the kernel VM/DMA allocation.
+    mmap = next(functions(fast, "dxrt_fast_mmap"))
+    yield section(mmap, "#line", "\t/* mmap holds") + "\t(void)s;\n\t(void)cpu;\n\treturn 0;\n}\n"
+
 
 def check_removed_kernel_calls(modules):
     """Linux 7.3 has no strncpy, so a module that calls it does not build there."""

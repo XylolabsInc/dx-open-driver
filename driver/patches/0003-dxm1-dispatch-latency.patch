@@ -5,7 +5,7 @@ Subject: [PATCH 3/9] Cut fast-path dispatch latency
 
 diff --git a/modules/include/dx_fast_trace.h b/modules/include/dx_fast_trace.h
 new file mode 100644
-index 0000000..c51c544
+index 0000000..40584eb
 --- /dev/null
 +++ b/modules/include/dx_fast_trace.h
 @@ -0,0 +1,82 @@
@@ -92,7 +92,7 @@ index 0000000..c51c544
 +
 +#endif
 diff --git a/modules/include/dx_pcie_api.h b/modules/include/dx_pcie_api.h
-index 4184c5a..ee180f1 100644
+index 9ee72f0..dcda250 100644
 --- a/modules/include/dx_pcie_api.h
 +++ b/modules/include/dx_pcie_api.h
 @@ -64,9 +64,20 @@ struct vm_area_struct;
@@ -118,10 +118,10 @@ index 4184c5a..ee180f1 100644
  /* PCIe EXternal API */
  int dx_sgdma_init(int dev_id);
 diff --git a/modules/include/dxrt_drv.h b/modules/include/dxrt_drv.h
-index 7f14302..3fe9760 100644
+index 8612e53..2b8c712 100644
 --- a/modules/include/dxrt_drv.h
 +++ b/modules/include/dxrt_drv.h
-@@ -548,6 +548,14 @@ struct dxdev {
+@@ -554,6 +554,14 @@ struct dxdev {
      struct mutex request_queue2_mutex;
      struct mutex request_high_queue_mutex;
  
@@ -137,10 +137,10 @@ index 7f14302..3fe9760 100644
      wait_queue_head_t request_wq;
      dxrt_request_list_t requests;
 diff --git a/modules/pci_deepx/dw-edma-core.c b/modules/pci_deepx/dw-edma-core.c
-index cbbc523..f25ecfc 100644
+index 94aaf24..f472ff0 100644
 --- a/modules/pci_deepx/dw-edma-core.c
 +++ b/modules/pci_deepx/dw-edma-core.c
-@@ -42,6 +42,7 @@
+@@ -46,6 +46,7 @@
  #include "dx_pcie_api.h"
  #include "dw-edma-thread.h"
  #include "dx_message.h"
@@ -148,7 +148,7 @@ index cbbc523..f25ecfc 100644
  #include "dw-edma-mem.h"
  
  #ifdef DX_DEBUG_ENABLE /*DEEPX MODIFIED*/
-@@ -2475,6 +2476,10 @@ static irqreturn_t user_irq_service(int irq, struct dx_dma_user_irq *user_irq)
+@@ -2479,6 +2480,10 @@ static irqreturn_t user_irq_service(int irq, struct dx_dma_user_irq *user_irq)
  		pr_err("Invalid user_irq\n");
  		return IRQ_NONE;
  	}
@@ -159,7 +159,7 @@ index cbbc523..f25ecfc 100644
  	dbg_irq("event irq data : %d[%p,%p]\n", user_irq->events_irq, &user_irq->events_irq, &user_irq->events_wq);
  
  #if IS_ENABLED(CONFIG_DX_AI_ACCEL_RT)
-@@ -2804,6 +2809,8 @@ static irqreturn_t dw_edma_interrupt(int irq, void *data, bool write)
+@@ -2808,6 +2813,8 @@ static irqreturn_t dw_edma_interrupt(int irq, void *data, bool write)
  #ifdef DMA_PERF_MEASURE
  	struct dw_edma_info *info;
  #endif
@@ -168,7 +168,7 @@ index cbbc523..f25ecfc 100644
  	if (!dx_pcie_ready(dw))
  		return IRQ_NONE;
  	if (write) {
-@@ -2831,6 +2838,12 @@ static irqreturn_t dw_edma_interrupt(int irq, void *data, bool write)
+@@ -2835,6 +2842,12 @@ static irqreturn_t dw_edma_interrupt(int irq, void *data, bool write)
  	}
  
  	val &= mask;
@@ -181,7 +181,7 @@ index cbbc523..f25ecfc 100644
  #ifdef DMA_PERF_MEASURE
  	if (val && g_perf_enabled) {
  		for_each_set_bit(pos, &val, total) {
-@@ -3049,6 +3062,8 @@ static int dw_edma_channel_setup(struct dw_edma_chip *chip, bool write,
+@@ -3053,6 +3066,8 @@ static int dw_edma_channel_setup(struct dw_edma_chip *chip, bool write,
  		chan->request = EDMA_REQ_NONE;
  		chan->status = EDMA_ST_IDLE;
  		chan->aborted = false;
@@ -191,7 +191,7 @@ index cbbc523..f25ecfc 100644
  		atomic64_set(&chan->done_isr_cnt, 0);
  		atomic64_set(&chan->done_replay_cnt, 0);
 diff --git a/modules/pci_deepx/dw-edma-thread.c b/modules/pci_deepx/dw-edma-thread.c
-index 8b6648a..a848b26 100644
+index 3d02a64..8af94d8 100644
 --- a/modules/pci_deepx/dw-edma-thread.c
 +++ b/modules/pci_deepx/dw-edma-thread.c
 @@ -24,6 +24,7 @@
@@ -282,10 +282,10 @@ index 8b6648a..a848b26 100644
  {
  	struct dw_edma_info *info;
 diff --git a/modules/pci_deepx/dw-edma-v0-core.c b/modules/pci_deepx/dw-edma-v0-core.c
-index 561c6e4..d587e03 100644
+index 27916db..f2c8acd 100644
 --- a/modules/pci_deepx/dw-edma-v0-core.c
 +++ b/modules/pci_deepx/dw-edma-v0-core.c
-@@ -565,10 +565,12 @@ static void notify_peer_channels(struct dw_edma_chan *initiator)
+@@ -569,10 +569,12 @@ static void notify_peer_channels(struct dw_edma_chan *initiator)
  	for (i = start; i < end; i++) {
  		struct dw_edma_chan *peer = &dw->chan[i];
  
@@ -299,7 +299,7 @@ index 561c6e4..d587e03 100644
  			pr_warn("CH%d: peer channel killed by engine_en cycle (initiator CH%d)\n",
  				peer->id, initiator->id);
  			WRITE_ONCE(peer->hw_err, true);
-@@ -704,6 +706,9 @@ static void edma_reprogram_hw(struct dw_edma *dw)
+@@ -708,6 +710,9 @@ static void edma_reprogram_hw(struct dw_edma *dw)
  {
  	int i;
  
@@ -309,7 +309,7 @@ index 561c6e4..d587e03 100644
  	/* Clean slate — mask and clear all pending interrupts */
  	SET_BOTH_32(dw, int_mask,
  		    EDMA_V0_DONE_INT_MASK | EDMA_V0_ABORT_INT_MASK);
-@@ -1821,6 +1826,100 @@ static void dw_edma_v0_xfer_llm_not(struct dw_edma_chunk *chunk)
+@@ -1825,6 +1830,100 @@ static void dw_edma_v0_xfer_llm_not(struct dw_edma_chunk *chunk)
  		  FIELD_PREP(EDMA_V0_DOORBELL_CH_MASK, chan->id));
  }
  
@@ -411,7 +411,7 @@ index 561c6e4..d587e03 100644
  {
  	struct dw_edma *dw = chan->chip->dw;
 diff --git a/modules/pci_deepx/dx_fast_dma.inc b/modules/pci_deepx/dx_fast_dma.inc
-index 8dc6e25..b257296 100644
+index 46ca6c1..c65fae0 100644
 --- a/modules/pci_deepx/dx_fast_dma.inc
 +++ b/modules/pci_deepx/dx_fast_dma.inc
 @@ -1,6 +1,18 @@
@@ -593,18 +593,18 @@ index 8dc6e25..b257296 100644
 +}
 +EXPORT_SYMBOL_GPL(dx_fast_pdma_wait);
 diff --git a/modules/pci_deepx/dx_message.c b/modules/pci_deepx/dx_message.c
-index 774ef44..b68b87d 100644
+index a84f83d..522ff5a 100644
 --- a/modules/pci_deepx/dx_message.c
 +++ b/modules/pci_deepx/dx_message.c
-@@ -21,6 +21,7 @@
+@@ -22,6 +22,7 @@
  #include "dx_message.h"
  #include "dx_cdev_ctrl.h"
  #include "dx_mmio_compat.h"
 +#include "dx_fast_trace.h"
+ #include "dxrt_recovery_cfg.h"
  
  #define MSGRAM_MSG_OFFSET_V3       (0x7000) /* Base address of message */
- #define MSGRAM_REQUEST0_OFFSET_V3  (0x1000)
-@@ -202,12 +203,71 @@ int dx_pcie_is_response_queue_empty(u32 dev_id, int dma_ch)
+@@ -204,12 +205,71 @@ int dx_pcie_is_response_queue_empty(u32 dev_id, int dma_ch)
  }
  EXPORT_SYMBOL_GPL(dx_pcie_is_response_queue_empty);
  
@@ -678,7 +678,7 @@ index 774ef44..b68b87d 100644
  void dx_pcie_enqueue_response(u32 dev_id, int dma_ch)
  {
  	unsigned long flags;
-@@ -238,7 +298,10 @@ void dx_pcie_enqueue_response(u32 dev_id, int dma_ch)
+@@ -240,7 +300,10 @@ void dx_pcie_enqueue_response(u32 dev_id, int dma_ch)
  		list_del_init(&entry->list);
  	}
  
@@ -690,7 +690,7 @@ index 774ef44..b68b87d 100644
  		/* v3 owns its DMA addresses. Skip six echoed address/length
  		 * words while retaining status, identity and bandwidth data. */
  		const void __iomem *src = dx_msg->response[dma_ch];
-@@ -252,6 +315,7 @@ void dx_pcie_enqueue_response(u32 dev_id, int dma_ch)
+@@ -254,6 +317,7 @@ void dx_pcie_enqueue_response(u32 dev_id, int dma_ch)
  		dx_memcpy_fromio32(&entry->response, dx_msg->response[dma_ch],
  				   sizeof(entry->response));
  	}
@@ -699,7 +699,7 @@ index 774ef44..b68b87d 100644
  	list_add_tail(&entry->list, &dx_msg->responses[dma_ch].list);
  	dbg_msg("%s: dev_id %d, ch %d, req_id %d, proc_id %d, pool %d",
 diff --git a/modules/pci_deepx/dx_sgdma.c b/modules/pci_deepx/dx_sgdma.c
-index 89d6baa..34030f2 100644
+index 1cb4c76..326d94c 100644
 --- a/modules/pci_deepx/dx_sgdma.c
 +++ b/modules/pci_deepx/dx_sgdma.c
 @@ -560,6 +560,8 @@ int dx_pcie_reset_dma_channels(int dev_id)
@@ -712,10 +712,10 @@ index 89d6baa..34030f2 100644
  	/* Guard against use-after-free during concurrent PCI remove */
  	if (atomic_read(&dw->dev_state) == DX_DEV_REMOVING) {
 diff --git a/modules/pci_deepx/include/dw-edma-core.h b/modules/pci_deepx/include/dw-edma-core.h
-index dcaa5ad..0475bee 100644
+index 2c5646d..79751fa 100644
 --- a/modules/pci_deepx/include/dw-edma-core.h
 +++ b/modules/pci_deepx/include/dw-edma-core.h
-@@ -254,6 +254,11 @@ struct dw_edma_chan {
+@@ -258,6 +258,11 @@ struct dw_edma_chan {
  	enum dw_edma_status		status;
  	u8						configured;
  	u8 						en_lie;   /* Generate a local interrupt to start npu */
@@ -727,7 +727,7 @@ index dcaa5ad..0475bee 100644
  	bool					is_llm;   /* Enable Linked List Mode */
  	bool					aborted;  /* Set by abort ISR, checked by sg_process */
  	bool					hw_err;   /* Channel stuck in CS=2, HW irrecoverable */
-@@ -451,7 +456,7 @@ struct dw_edma {
+@@ -455,7 +460,7 @@ struct dw_edma {
  	struct completion io_drained;
  	bool published;
  	bool shutting_down;
@@ -737,7 +737,7 @@ index dcaa5ad..0475bee 100644
  	bool restore_d3cold;
  	struct pci_saved_state *probe_state;
 diff --git a/modules/pci_deepx/include/dw-edma-thread.h b/modules/pci_deepx/include/dw-edma-thread.h
-index 967693d..5c45a7c 100644
+index e72d2f6..3ccab40 100644
 --- a/modules/pci_deepx/include/dw-edma-thread.h
 +++ b/modules/pci_deepx/include/dw-edma-thread.h
 @@ -46,6 +46,8 @@ struct dw_edma_info {
@@ -750,7 +750,7 @@ index 967693d..5c45a7c 100644
  extern void dw_edma_dma_deallocation(struct dma_chan **_chan);
  
 diff --git a/modules/pci_deepx/include/dw-edma-v0-core.h b/modules/pci_deepx/include/dw-edma-v0-core.h
-index 5f24727..3eafeb5 100644
+index dc9864e..ffd380b 100644
 --- a/modules/pci_deepx/include/dw-edma-v0-core.h
 +++ b/modules/pci_deepx/include/dw-edma-v0-core.h
 @@ -1,4 +1,6 @@
@@ -758,9 +758,9 @@ index 5f24727..3eafeb5 100644
 +// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 +// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
  /*
-  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
-  * DeepX eDMA PCIe driver
-@@ -38,6 +40,11 @@ int dw_edma_v0_core_launch_precopied(struct dw_edma_chunk *chunk);
+  * Derived from Linux kernel drivers/dma/dw-edma/:
+  * Copyright (c) 2018-2019 Synopsys, Inc. and/or its affiliates.
+@@ -42,6 +44,11 @@ int dw_edma_v0_core_launch_precopied(struct dw_edma_chunk *chunk);
  int dw_edma_v0_core_device_config(struct dw_edma_chan *chan);
  void dw_edma_v0_core_engine_disable(struct dw_edma_chan *chan);
  void dw_edma_v0_core_engine_enable(struct dw_edma_chan *chan);
@@ -773,10 +773,10 @@ index 5f24727..3eafeb5 100644
  void dw_edma_v0_core_debugfs_on(struct dw_edma_chip *chip);
  void dw_edma_v0_core_debugfs_off(struct dw_edma_chip *chip);
 diff --git a/modules/rt/dxrt_drv_message.c b/modules/rt/dxrt_drv_message.c
-index d0a16f7..7d05941 100644
+index 4565021..dba396d 100644
 --- a/modules/rt/dxrt_drv_message.c
 +++ b/modules/rt/dxrt_drv_message.c
-@@ -700,6 +700,8 @@ static int dxrt_schedule(struct dxdev* dev, dxrt_message_t *msg, struct dxrt_fil
+@@ -702,6 +702,8 @@ static int dxrt_schedule(struct dxdev* dev, dxrt_message_t *msg, struct dxrt_fil
                  ret = -EINVAL;
              }
              pr_debug("%d: %s: sub_cmd:%d, bound:%d, queue:%d\n", num, __func__, msg->sub_cmd, data.bound, data.queue);
@@ -785,24 +785,28 @@ index d0a16f7..7d05941 100644
              if (ret == 0) {
                  if (dev->msg) {
                      void __iomem *data_base = DXRT_MSG_DATA_ADDR(dev);
-@@ -850,6 +852,12 @@ static int dxrt_npu_run_requset_acc(struct dxdev* dev, dxrt_request_acc_t *req,
-         return -EBUSY;
- 
-     mutex_lock(lock);
+@@ -916,7 +918,15 @@ static int dxrt_npu_run_requset_acc(struct dxdev* dev, dxrt_request_acc_t *req,
+         ret = dxrt_enqueue_v2(queue, req);
+         if (ret == 0)
+             (void)dx_pcie_notify_req_to_device(num, q_num, 0);
+-    } else if (dxrt_is_queue_full(queue)) {
++        goto unlock_queue;
++    }
 +    /* A fast session may have left this queue's last ACK unobserved. */
 +    if (q_num >= 0 && q_num <= DX_NORMAL_QUEUE_MAX && dev->fast_ack_due[q_num]) {
 +        if (dxrt_enqueue_irq_done(queue))
 +            pr_warn("%s: owed enqueue ACK never arrived\n", __func__);
 +        dev->fast_ack_due[q_num] = false;
 +    }
-     if (dxrt_is_queue_full(queue)) {
++    if (dxrt_is_queue_full(queue)) {
          ret = -EBUSY;
          pr_debug( "%s: %d rejected.\n", __func__, req->req_id);
+     } else {
 diff --git a/modules/rt/dxrt_fast.inc b/modules/rt/dxrt_fast.inc
-index 9c6411a..bad4bbf 100644
+index c249bb9..396d2c6 100644
 --- a/modules/rt/dxrt_fast.inc
 +++ b/modules/rt/dxrt_fast.inc
-@@ -1,21 +1,206 @@
+@@ -1,12 +1,64 @@
  // SPDX-License-Identifier: GPL-2.0-only
  // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
  
@@ -864,6 +868,13 @@ index 9c6411a..bad4bbf 100644
 +/* A reply taken from the response slot, kept until its ISR copy arrives
 + * so the two can be compared.
 + */
+ static int fast_require_v1(struct dxdev *dev)
+ {
+ 	if (dxrt_queue_proto(dev) == DXRT_QUEUE_PROTO_V1)
+@@ -16,15 +68,148 @@ static int fast_require_v1(struct dxdev *dev)
+ 	return -EOPNOTSUPP;
+ }
+ 
 +struct dx_fast_rp {
 +	u32 id, inf_time, proc_id;
 +	s32 status;
@@ -1010,7 +1021,7 @@ index 9c6411a..bad4bbf 100644
  void dxrt_fast_release(struct dxrt_file_ctx *ctx)
  {
  	struct dx_fast_state *s = ctx->fast;
-@@ -25,10 +210,49 @@ void dxrt_fast_release(struct dxrt_file_ctx *ctx)
+@@ -34,10 +219,49 @@ void dxrt_fast_release(struct dxrt_file_ctx *ctx)
  		atomic_dec(&ctx->dx->open_files);
  		return;
  	}
@@ -1062,7 +1073,7 @@ index 9c6411a..bad4bbf 100644
  	kvfree(s);
  	atomic_set(&ctx->dx->open_files, 0);
  }
-@@ -68,8 +292,27 @@ int dxrt_fast_mmap(struct dxrt_file_ctx *ctx, struct vm_area_struct *vma)
+@@ -80,8 +304,27 @@ int dxrt_fast_mmap(struct dxrt_file_ctx *ctx, struct vm_area_struct *vma)
  		goto restore;
  	}
  	s->results = cpu;
@@ -1091,7 +1102,7 @@ index 9c6411a..bad4bbf 100644
  	ret = 0;
  	goto out;
  restore:
-@@ -129,30 +372,217 @@ static int fast_validate(struct dxrt_file_ctx *ctx, const struct dx_fast_plan *p
+@@ -141,30 +384,217 @@ static int fast_validate(struct dxrt_file_ctx *ctx, const struct dx_fast_plan *p
  	return 0;
  }
  
@@ -1326,7 +1337,7 @@ index 9c6411a..bad4bbf 100644
  }
  
  /* Firmware assigns the response channel. Completion order can differ
-@@ -178,64 +608,231 @@ static bool fast_changed(struct dxrt_file_ctx *ctx)
+@@ -190,64 +620,231 @@ static bool fast_changed(struct dxrt_file_ctx *ctx)
  		dx_pcie_detached(ctx->binding);
  }
  
@@ -1592,7 +1603,7 @@ index 9c6411a..bad4bbf 100644
  		if (ret)
  			return ret;
  	}
-@@ -259,21 +856,34 @@ static int fast_execute(struct dxrt_file_ctx *ctx, const struct dx_fast_plan *p)
+@@ -271,21 +868,34 @@ static int fast_execute(struct dxrt_file_ctx *ctx, const struct dx_fast_plan *p)
  				ret = -EINTR;
  				break;
  			}
@@ -1633,7 +1644,7 @@ index 9c6411a..bad4bbf 100644
  			if (!ret)
  				ret = err;
  		}
-@@ -284,9 +894,25 @@ static int fast_execute(struct dxrt_file_ctx *ctx, const struct dx_fast_plan *p)
+@@ -296,9 +906,25 @@ static int fast_execute(struct dxrt_file_ctx *ctx, const struct dx_fast_plan *p)
  	if (atomic_read(&ctx->dx->recovery_epoch) != s->epoch ||
  	    atomic_read(&ctx->dx->recovering) || dxrt_dev_state_errno(ctx->dx))
  		return -EIO;
@@ -1662,7 +1673,7 @@ index 9c6411a..bad4bbf 100644
  }
  
  static long fast_command(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned long arg)
-@@ -294,12 +920,14 @@ static long fast_command(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned l
+@@ -306,12 +932,14 @@ static long fast_command(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned l
  	struct dxdev *d = ctx->dx;
  	struct dx_fast_state *s = ctx->fast;
  	struct dx_fast_plan *p;
@@ -1678,7 +1689,7 @@ index 9c6411a..bad4bbf 100644
  	if (!current->mm || ctx->owner_tgid != current->tgid || atomic_read(&ctx->terminating))
  		return -ECANCELED;
  	if (cmd == DXRT_IOCTL_FAST_CAPS) {
-@@ -329,7 +957,12 @@ static long fast_command(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned l
+@@ -341,7 +969,12 @@ static long fast_command(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned l
  	if (arg >= DX_FAST_PLANS || !(p = s->plans[arg]) ||
  	    (cmd == DXRT_IOCTL_EXEC_BATCH) != (p->count > 1))
  		return -EINVAL;

@@ -5,6 +5,10 @@
 
 ## Patch verification
 
+For 3.3.0, `make test-driver` exercises the regular enqueue and fast mmap admission checks with stub firmware that advertises V2. It checks the default V1 handshake, rejection of fast mmap when V2 is selected, and an auto-selected V2 latch across recovery.
+
+The card results below are from earlier driver releases.
+
 | Patches | Method and result |
 | --- | --- |
 | 0001 | Clean apply; normal and `DX_DEBUG_FS` builds on Linux `7.0.0-48-generic`; symbol, shell, and udev checks. Physical hotplug outside scope. |

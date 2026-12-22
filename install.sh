@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-# One-command DKMS installer and status helper for dx-open-driver (dxm1-open 3.2.3).
+# One-command DKMS installer and status helper for dx-open-driver (dxm1-open 3.3.0).
 set -euo pipefail
 
 HERE=$(cd -- "$(dirname -- "$0")" && pwd)
@@ -22,8 +22,8 @@ Options:
   -h, --help        Show this help
 
 Environment:
-  DX_SOURCE         Optional local checkout of DEEPX-AI/dx_rt_npu_linux_driver (v2.7.0).
-                    If omitted, v2.7.0 is fetched automatically unless DX_AUTO_FETCH=0.
+  DX_SOURCE         Optional local checkout of DEEPX-AI/dx_rt_npu_linux_driver (v2.7.1).
+                    If omitted, v2.7.1 is fetched automatically unless DX_AUTO_FETCH=0.
 EOF
 }
 
