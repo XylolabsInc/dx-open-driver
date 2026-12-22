@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+
+"""Run staged driver functions against userspace implementations of kernel APIs."""
+
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def functions(path, *names):
+    source = path.read_text()
+    for name in names:
+        match = re.search(
+            rf"^[\w *]+\b{name}\([^;{{}}]*\)\n\{{\n.*?^\}}$",
+            source,
+            re.MULTILINE | re.DOTALL,
+        )
+        if not match:
+            raise ValueError(f"{path}: cannot find definition of {name}")
+        line = source.count("\n", 0, match.start()) + 1
+        yield f'#line {line} "{path.name}"\n{match[0]}'
+
+
+def section(text, start, end):
+    start_at = text.index(start)
+    return text[start_at:text.index(end, start_at)]
+
+
+def driver_code(modules):
+    pcie = modules / "pci_deepx"
+    rt = modules / "rt"
+    probe = next(functions(pcie / "dw-edma-pcie.c", "dx_dma_pcie_probe"))
+    message = (pcie / "dx_message.c").read_text()
+
+    yield section(message, "#define MSGRAM_MSG_OFFSET_V3", "typedef enum dxresp_lock_t")
+    yield section(message, "#define EP_IRQ_NORMAL_QUE0_LOCK_OFFSET", "/* Fast callers")
+    yield from functions(pcie / "dx_util.c", "dx_dev_free", "dx_pcie_get", "dx_pcie_put",
+                         "dx_pcie_detached", "dx_pcie_ready", "dx_dev_publish",
+                         "dx_pcie_io_end", "dx_dev_unpublish", "dx_pcie_io_begin")
+    yield from functions(pcie / "dw-edma-pcie.c", "dx_dma_release_binding")
+    # These probe blocks depend only on PCI BAR and devres APIs.
+    yield """
+static int probe_binding(struct pci_dev *pdev, struct dw_edma **out)
+{
+    struct device *dev = &pdev->dev;
+    struct dw_edma_chip *chip = pci_get_drvdata(pdev);
+    struct dw_edma *dw;
+    int err;
+""" + section(probe, "\tif (!chip)", "\terr = pci_disable_link_state") + """
+    *out = dw;
+    return 0;
+}
+"""
+    yield """
+static int probe_bars(struct pci_dev *pdev, struct dw_edma_pcie_data vsec_data,
+                      void **bars)
+{
+    struct device *dev = &pdev->dev;
+    int i, mask;
+""" + section(probe, "\tif (vsec_data.rg.bar", "\n\tpci_set_master(pdev);") + """
+    return 0;
+}
+"""
+    yield from functions(pcie / "dx_link_health.c", "dx_pcie_check_link_health",
+                         "dx_pcie_mmio_safe", "dx_dma_quiesce_for_link_down",
+                         "dx_link_health_start", "dx_link_health_stop")
+    yield """
+static void probe_publish(struct dw_edma *dw)
+{
+""" + section(probe, "\tatomic_set(&dw->dev_state, DX_DEV_LIVE);",
+              '\n\tpci_info(pdev, "[%s] Probe Done!!') + "}\n"
+    yield from functions(pcie / "dw-edma-v0-core.c", "dx_restore_pci_state")
+    yield from functions(pcie / "dw-edma-pcie.c", "dx_dma_quiesce_channels",
+                         "dx_dma_quiesce", "dx_dma_pcie_remove")
+    yield from functions(pcie / "dw-edma-thread.c", "dw_edma_wait_done")
+    yield from functions(pcie / "dx_sgdma.c", "dx_sgdma_ready_for_channel_alloc")
+    yield from functions(pcie / "dx_message.c", "dx_pcie_set_message_ram_offs",
+                         "dx_pcie_get_request_queue", "dx_notify_addr", "dx_fast_notify")
+    yield from functions(rt / "dxrt_drv_cdev.c", "dxrt_dev_open")
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="dx-driver-regressions-") as tmp:
+        out = Path(tmp)
+        staged = out / "staged"
+        subprocess.run(["bash", ROOT / "driver/prepare.sh", staged], check=True)
+        (out / "driver-under-test.h").write_text("\n\n".join(driver_code(staged / "modules")))
+        executable = out / "driver-regressions"
+        compiler = shlex.split(os.environ.get("CC") or "cc")
+        subprocess.run([
+            *compiler, "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+            "-Wno-unused-parameter", "-I", out, ROOT / "tests/driver-regressions.c",
+            "-o", executable,
+        ], check=True)
+        subprocess.run([executable], check=True)
+
+
+if __name__ == "__main__":
+    main()

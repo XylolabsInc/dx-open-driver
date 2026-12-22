@@ -17,7 +17,7 @@
   <a href="docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-Linux kernel driver for the DEEPX DX-M1, packaged for DKMS as `dxm1-open` 3.2.2.
+Linux kernel driver for the DEEPX DX-M1, packaged for DKMS as `dxm1-open` 3.2.3.
 It patches DEEPX's public [dx_rt_npu_linux_driver v2.7.0](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.0)
 and builds the `dx_dma` and `dxrt_driver` modules. DEEPX's `libdxrt.so` keeps
 working, and [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime)
@@ -126,11 +126,13 @@ Common failures:
 - `Build directory must be empty` → pass a new `mktemp -d` directory.
 - `EIO` on every client after a firmware timeout → [recover the card](#recover-from-eio); do not reload `dxrt_driver`.
 
+The paths below use the DKMS version built by this branch.
+
 Outputs:
 
 - `driver/prepare.sh OUT` writes the patched `modules/` tree, `dkms.conf` and `release.ver` to `OUT`.
 - `driver/build.sh OUT` adds `OUT/dx_dma.ko` and `OUT/dxrt_driver.ko`.
-- `install.sh` puts the DKMS source in `/usr/src/dxm1-open-3.2.2` and the modules under `/lib/modules/$(uname -r)/updates/dkms/` (it prints their paths at the end). DKMS keeps its build log in `/var/lib/dkms/dxm1-open/3.2.2/build/make.log`. The device nodes are `/dev/dxrt*` and `/dev/dx_dma*`.
+- `install.sh` puts the DKMS source in `/usr/src/dxm1-open-3.2.3` and the modules under `/lib/modules/$(uname -r)/updates/dkms/` (it prints their paths at the end). DKMS keeps its build log in `/var/lib/dkms/dxm1-open/3.2.3/build/make.log`. The device nodes are `/dev/dxrt*` and `/dev/dx_dma*`.
 - Without `DX_SOURCE` or DEEPX's `/usr/src/dxrt-driver-dkms-2.7.0-2` tree, the scripts clone upstream into `${TMPDIR:-/tmp}/dx-upstream-v270.*` and delete it on exit.
 
 ### Slow start (for humans)
@@ -189,7 +191,7 @@ reboot. See [recovery and reset](docs/recovery-and-reset.md).
 | --- | --- | --- |
 | 3.0.0 | 3 (`EXEC_SYNC`, `EXEC_BATCH`) | Synchronous |
 | 3.1.0 | 3 (lower dispatch latency) | Synchronous |
-| 3.2.2 | 3 + ABI 4 (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) | Synchronous `Session` by default; opt-in `--async-reap`, `Session::run_chain`, and `dx_uapi` probes |
+| 3.2.2–3.2.3 | 3 + ABI 4 (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) | Synchronous `Session` by default; opt-in `--async-reap`, `Session::run_chain`, and `dx_uapi` probes |
 
 ## Documentation
 

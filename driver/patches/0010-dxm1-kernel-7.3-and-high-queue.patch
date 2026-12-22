@@ -1,0 +1,35 @@
+SPDX-License-Identifier: GPL-2.0-only
+Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+Date: 2026-12-22
+Subject: [PATCH 10/10] Build on Linux 7.3 and initialize the V3 high queue
+
+Use strscpy() for the IRQ name and initialize the high-queue address
+from the public V3 message-RAM layout.
+
+diff --git a/modules/pci_deepx/dw-edma-core.c b/modules/pci_deepx/dw-edma-core.c
+index bc99486..f4344b3 100644
+--- a/modules/pci_deepx/dw-edma-core.c
++++ b/modules/pci_deepx/dw-edma-core.c
+@@ -431,9 +431,9 @@ static void dx_user_irq_init(struct dw_edma *dw)
+ 			dw->irq[0].user_irqs[i].user_idx = i; /* 0 based */
+ 			if (dw->user_irq_vec_table[i].handler) {
+ 				event_id = dw->user_irq_vec_table[i].event_id;
+-				strncpy(dw->irq[0].user_irqs[event_id].name,
++				strscpy(dw->irq[0].user_irqs[event_id].name,
+ 					dw->user_irq_vec_table[i].name,
+-					sizeof(dw->user_irq_vec_table[i].name));
++					sizeof(dw->irq[0].user_irqs[event_id].name));
+ 			}
+ 			dw->irq[0].user_irqs[i].dw = dw;
+ 		}
+diff --git a/modules/pci_deepx/dx_message.c b/modules/pci_deepx/dx_message.c
+--- a/modules/pci_deepx/dx_message.c
++++ b/modules/pci_deepx/dx_message.c
+@@ -781,6 +781,7 @@ static int dx_pcie_set_message_ram_offs(struct dw_edma *dw)
+ 		ep_ram_info.req0_offs	= ep_ram_info.base_offs + MSGRAM_REQUEST0_OFFSET_V3;
+ 		ep_ram_info.req1_offs	= ep_ram_info.base_offs + MSGRAM_REQUEST1_OFFSET_V3;
+ 		ep_ram_info.req2_offs	= ep_ram_info.base_offs + MSGRAM_REQUEST2_OFFSET_V3;
++		ep_ram_info.req3_offs	= ep_ram_info.base_offs + MSGRAM_REQUEST3_OFFSET_V3;
+ 		ep_ram_info.resp0_offs	= ep_ram_info.base_offs + MSGRAM_RESPONSE0_OFFSET_V3;
+ 		ep_ram_info.resp1_offs	= ep_ram_info.base_offs + MSGRAM_RESPONSE1_OFFSET_V3;
+ 		ep_ram_info.resp2_offs	= ep_ram_info.base_offs + MSGRAM_RESPONSE2_OFFSET_V3;
