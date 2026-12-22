@@ -3,13 +3,43 @@ Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 Date: 2026-12-22
 Subject: [PATCH 10/10] Fix the V3 high queue and keep failed resets fenced
 
-Initialize the high-queue address from the public V3 layout. Restart link
-monitoring without changing the outcome of hardware reinitialization.
-Keep I/O blocked if DMA recovery fails or cannot verify channel status,
-and return before touching the firmware queues.
+Initialize the high-queue address from the public V3 layout and use
+strscpy() for the IRQ name. Restart link monitoring without changing
+the outcome of hardware reinitialization.
 
-Use strscpy() for the IRQ name on kernels that removed strncpy().
+Drain software queues and wake waiters when manual DMA recovery fails.
+Keep inference fenced until firmware has rebooted. Report the actual
+reset type so an FLR still leads to a firmware reboot.
 
+Retry the transport in the link worker when monitoring is enabled.
+Treat an entirely unreadable set of DMA channels as a transport error
+while retaining held buffers whenever any channel cannot be verified.
+
+diff --git a/modules/include/dx_pcie_api.h b/modules/include/dx_pcie_api.h
+index 4d92a29..d96a02a 100644
+--- a/modules/include/dx_pcie_api.h
++++ b/modules/include/dx_pcie_api.h
+@@ -126,6 +126,8 @@ u64 dx_pcie_get_booting_region(int dev_id, int id);
+ bool dx_pcie_test_and_clear_init_completed(int dev_id);
+ void dx_pcie_set_init_completed(int dev_id);
+ void dx_pcie_dequeue_event_response(u32 dev_id, dx_pcie_dev_event_t* response);
++void dx_pcie_dequeue_event_response_abortable(u32 dev_id, dx_pcie_dev_event_t *response,
++					     bool (*should_abort)(void *), void *data);
+ int dx_pcie_is_event_pending(u32 dev_id);
+ void dx_pcie_enqueue_event_response(u32 dev_id, uint32_t err_code);
+ void dx_pcie_enqueue_recovery_event(u32 dev_id, uint32_t subcode,
+diff --git a/modules/include/dxrt_drv.h b/modules/include/dxrt_drv.h
+index 7274fb3..ddcada0 100644
+--- a/modules/include/dxrt_drv.h
++++ b/modules/include/dxrt_drv.h
+@@ -748,6 +748,7 @@ extern dxrt_message_handler message_handler[];
+ #define dx_pcie_set_init_completed(...) 0
+ #define dx_pcie_enqueue_event_response(...) 0
+ #define dx_pcie_dequeue_event_response(...) 0
++#define dx_pcie_dequeue_event_response_abortable(...) do { } while (0)
+ #define dx_pcie_clear_event_response(...) 0
+ #define dx_pcie_enqueue_recovery_event(...) do {} while(0)
+ #define dx_pcie_enqueue_abort_event(...) do {} while(0)
 diff --git a/modules/pci_deepx/dw-edma-core.c b/modules/pci_deepx/dw-edma-core.c
 index bc99486..f4344b3 100644
 --- a/modules/pci_deepx/dw-edma-core.c
@@ -38,6 +68,63 @@ index 2346600..de6135e 100644
  	dx_dev_publish(dw);
  	dx_link_health_start(dw);
  
+diff --git a/modules/pci_deepx/dw-edma-v0-core.c b/modules/pci_deepx/dw-edma-v0-core.c
+index 9473741..6bc9fb8 100644
+--- a/modules/pci_deepx/dw-edma-v0-core.c
++++ b/modules/pci_deepx/dw-edma-v0-core.c
+@@ -1194,6 +1194,7 @@ static bool dx_edma_flr_channels_stuck(struct dw_edma *dw)
+ 	return false;
+ }
+ 
++/* Return 1 if SBR reset the firmware, 0 for FLR, or negative errno. */
+ int dw_edma_v0_core_pcie_reset(struct dw_edma *dw)
+ {
+ 	struct pci_dev *pdev;
+@@ -1286,7 +1287,7 @@ reset_again:
+ 		return -EIO;
+ 	}
+ 
+-	return 0;
++	return use_sbr;
+ }
+ 
+ static int dw_edma_v0_core_wait_channel_idle(struct dw_edma_chan *chan)
+diff --git a/modules/pci_deepx/dx_cdev_events.c b/modules/pci_deepx/dx_cdev_events.c
+index df25e05..fb4761e 100644
+--- a/modules/pci_deepx/dx_cdev_events.c
++++ b/modules/pci_deepx/dx_cdev_events.c
+@@ -168,7 +168,8 @@ void dx_pcie_interrupt_clear(int dev_id, int irq_id)
+ }
+ EXPORT_SYMBOL_GPL(dx_pcie_interrupt_clear);
+ 
+-void dx_pcie_interrupt_event(int dev_id)
++void dx_pcie_interrupt_event_abortable(int dev_id,
++				       bool (*should_abort)(void *), void *data)
+ {
+ 	struct dw_edma *dw = dx_dev_list_get(dev_id);
+ 	struct dx_dma_user_irq *event_irq;
+@@ -183,7 +184,8 @@ void dx_pcie_interrupt_event(int dev_id)
+ 		event_irq = &dw->irq[dw->dma_irqs + dw->event_irq_idx].user_irq;
+ 	}
+ 	dbg_irq("%s:%d start irq : %d[%p, %p]\n", __func__, current->tgid, event_irq->events_irq, &event_irq->events_irq, &event_irq->events_wq);
+-	wait_event_interruptible(event_irq->events_wq, event_irq->events_irq != 0);
++	wait_event_interruptible(event_irq->events_wq, event_irq->events_irq != 0 ||
++				 (should_abort && should_abort(data)));
+ 	dbg_irq("%s:%d wake irq : %d[%p, %p]\n", __func__, current->tgid, event_irq->events_irq, &event_irq->events_irq, &event_irq->events_wq);
+ 
+ 	spin_lock_irqsave(&event_irq->events_lock, flags);
+@@ -191,6 +193,11 @@ void dx_pcie_interrupt_event(int dev_id)
+ 		event_irq->events_irq = 0;
+ 	spin_unlock_irqrestore(&event_irq->events_lock, flags);
+ }
++
++void dx_pcie_interrupt_event(int dev_id)
++{
++	dx_pcie_interrupt_event_abortable(dev_id, NULL, NULL);
++}
+ EXPORT_SYMBOL_GPL(dx_pcie_interrupt_event);
+ 
+ unsigned int dx_pcie_interrupt_wakeup(int dev_id, int irq_id)
 diff --git a/modules/pci_deepx/dx_link_health.c b/modules/pci_deepx/dx_link_health.c
 index 2d5747e..7ea8a90 100644
 --- a/modules/pci_deepx/dx_link_health.c
@@ -55,10 +142,42 @@ index 2d5747e..7ea8a90 100644
  	/* Also refresh a resident RT module after a new binding at this ID. */
  	if (live)
 diff --git a/modules/pci_deepx/dx_message.c b/modules/pci_deepx/dx_message.c
-index ccbe23f..5b7cadc 100644
+index ccbe23f..84ef485 100644
 --- a/modules/pci_deepx/dx_message.c
 +++ b/modules/pci_deepx/dx_message.c
-@@ -781,6 +781,7 @@ static int dx_pcie_set_message_ram_offs(struct dw_edma *dw)
+@@ -556,7 +556,8 @@ void dx_pcie_enqueue_abort_event(u32 dev_id, uint32_t err_code,
+ EXPORT_SYMBOL_GPL(dx_pcie_enqueue_abort_event);
+ 
+ 
+-void dx_pcie_dequeue_event_response(u32 dev_id, dx_pcie_dev_event_t* response)
++void dx_pcie_dequeue_event_response_abortable(u32 dev_id, dx_pcie_dev_event_t *response,
++					     bool (*should_abort)(void *), void *data)
+ {
+ 	struct dw_edma *dw = dx_dev_list_get(dev_id);
+ 	struct dx_pcie_msg *dx_msg;
+@@ -578,7 +579,7 @@ void dx_pcie_dequeue_event_response(u32 dev_id, dx_pcie_dev_event_t* response)
+ 	}
+ 	spin_unlock_irqrestore(&dx_msg->event_lock, flags);
+ 
+-	dx_pcie_interrupt_event(dev_id);
++	dx_pcie_interrupt_event_abortable(dev_id, should_abort, data);
+ 
+ 	spin_lock_irqsave(&dx_msg->event_lock, flags);
+ 	if (dx_msg->event_queue.count > 0) {
+@@ -590,6 +591,12 @@ void dx_pcie_dequeue_event_response(u32 dev_id, dx_pcie_dev_event_t* response)
+ 	}
+ 	spin_unlock_irqrestore(&dx_msg->event_lock, flags);
+ }
++EXPORT_SYMBOL_GPL(dx_pcie_dequeue_event_response_abortable);
++
++void dx_pcie_dequeue_event_response(u32 dev_id, dx_pcie_dev_event_t *response)
++{
++	dx_pcie_dequeue_event_response_abortable(dev_id, response, NULL, NULL);
++}
+ EXPORT_SYMBOL_GPL(dx_pcie_dequeue_event_response);
+ 
+ int dx_pcie_is_event_pending(u32 dev_id)
+@@ -781,6 +788,7 @@ static int dx_pcie_set_message_ram_offs(struct dw_edma *dw)
  		ep_ram_info.req0_offs	= ep_ram_info.base_offs + MSGRAM_REQUEST0_OFFSET_V3;
  		ep_ram_info.req1_offs	= ep_ram_info.base_offs + MSGRAM_REQUEST1_OFFSET_V3;
  		ep_ram_info.req2_offs	= ep_ram_info.base_offs + MSGRAM_REQUEST2_OFFSET_V3;
@@ -67,9 +186,25 @@ index ccbe23f..5b7cadc 100644
  		ep_ram_info.resp1_offs	= ep_ram_info.base_offs + MSGRAM_RESPONSE1_OFFSET_V3;
  		ep_ram_info.resp2_offs	= ep_ram_info.base_offs + MSGRAM_RESPONSE2_OFFSET_V3;
 diff --git a/modules/pci_deepx/dx_sgdma.c b/modules/pci_deepx/dx_sgdma.c
-index 34a052f..fe12929 100644
+index 34a052f..dc1911b 100644
 --- a/modules/pci_deepx/dx_sgdma.c
 +++ b/modules/pci_deepx/dx_sgdma.c
+@@ -547,13 +547,13 @@ EXPORT_SYMBOL_GPL(dx_sgdma_unregister_owner);
+  * halt any in-flight transfers, clear pending descriptors and return
+  * each channel to the idle state.  Called during error recovery.
+  *
+- * Return: 0 on success, negative errno on failure.
++ * Return: 0 on success, 1 if SBR rebooted firmware, negative errno on failure.
+  */
+ int dx_pcie_reset_dma_channels(int dev_id)
+ {
+ 	struct dw_edma *dw = dx_dev_list_get(dev_id);
+ 	int i, ret, err = 0;
+-	bool quiet = true;
++	bool quiet = true, readable = false, retry_link;
+ 	long seq;
+ 
+ 	if (!dw) {
 @@ -608,18 +608,14 @@ int dx_pcie_reset_dma_channels(int dev_id)
  				stuck = true;
  			}
@@ -92,7 +227,65 @@ index 34a052f..fe12929 100644
  	}
  
  	/* Bump recovery epoch BEFORE setting hw_err / waking threads.
-@@ -797,11 +793,14 @@ int dx_pcie_reset_dma_channels(int dev_id)
+@@ -724,45 +720,39 @@ int dx_pcie_reset_dma_channels(int dev_id)
+ 	}
+ 
+ 	/*
+-	 * If any channels are still stuck after terminate_all,
+-	 * perform PCIe SBR to reset the endpoint.
++	 * If any readable channel is still stuck after terminate_all,
++	 * reset the endpoint.
+ 	 */
+ 	{
+-		bool needs_sbr = false;
++		bool needs_reset = false;
+ 
+ 		for (i = 0; i < dw->wr_ch_cnt + dw->rd_ch_cnt; i++) {
+ 			u32 cs;
+ 
+ 			if (dw_edma_v0_core_ch_status_checked(&dw->chan[i], &cs)) {
+-				quiet = false;	/* unreadable, as upstream: no SBR */
++				quiet = false;
+ 				continue;
+ 			}
++			readable = true;
+ 			if (cs == 1 || cs == 2) {
+ 				pr_warn("[%s] dev %d CH%d still stuck (CS=%u) after terminate\n",
+ 					__func__, dev_id, i, cs);
+-				needs_sbr = true;
++				needs_reset = true;
+ 			}
+ 		}
+ 
+-		if (needs_sbr) {
+-			int sbr_ret;
+-
++		if (needs_reset) {
+ 			pr_warn("[%s] dev %d: channels stuck, performing endpoint reset\n",
+ 				__func__, dev_id);
+-			sbr_ret = dw_edma_v0_core_pcie_reset(dw);
+-			if (sbr_ret) {
++			ret = dw_edma_v0_core_pcie_reset(dw);
++			if (ret < 0) {
+ 				pr_err("[%s] dev %d: endpoint reset failed (%d)\n",
+-					__func__, dev_id, sbr_ret);
++					__func__, dev_id, ret);
+ 				quiet = false;
+ 				if (!err)
+-					err = sbr_ret;
++					err = ret;
+ 			} else {
+-				/*
+-				 * Reset succeeded: return 1 to tell the caller
+-				 * that FW was reset and cannot respond to
+-				 * messages until re-initialized.
+-				 */
+-				err = 1;
++				err = ret;
+ 			}
+ 		}
+ 
+@@ -797,11 +787,17 @@ int dx_pcie_reset_dma_channels(int dev_id)
  	/* Still not LIVE: no polled transfer started after the check above. */
  	if (quiet)
  		dx_fast_quiesced(dw, seq);
@@ -101,48 +294,149 @@ index 34a052f..fe12929 100644
 -	if (atomic_cmpxchg(&dw->dev_state, DX_DEV_RECOVERING, DX_DEV_LIVE) ==
 -	    DX_DEV_RECOVERING)
 -		atomic_cmpxchg(&dw->link_state, DX_LINK_RECOVERING, DX_LINK_UP);
-+	else if (!err)
++	/* Unreadable channels prevent reclaim. Fail recovery if the whole
++	 * channel register block is unreadable. */
++	if (!readable && !err)
 +		err = -EIO;
 +
-+	/* Leave a failed reset fenced so the link worker can retry. */
++	/* Leave a failed reset fenced when the link worker can retry. */
++	retry_link = err < 0 && atomic_read(&dw->link_health_enabled);
 +	if (atomic_cmpxchg(&dw->dev_state, DX_DEV_RECOVERING,
-+			   err < 0 ? DX_DEV_AER_RESET : DX_DEV_LIVE) == DX_DEV_RECOVERING)
++			   retry_link ? DX_DEV_AER_RESET : DX_DEV_LIVE) == DX_DEV_RECOVERING)
 +		atomic_cmpxchg(&dw->link_state, DX_LINK_RECOVERING,
-+			       err < 0 ? DX_LINK_DOWN : DX_LINK_UP);
++			       retry_link ? DX_LINK_DOWN : DX_LINK_UP);
  	mutex_unlock(&dw->wr_lock);
  
  	pr_info("[%s] dev %d DMA channel reset %s\n",
+diff --git a/modules/pci_deepx/include/dx_cdev_ctrl.h b/modules/pci_deepx/include/dx_cdev_ctrl.h
+index ca93198..46235ca 100644
+--- a/modules/pci_deepx/include/dx_cdev_ctrl.h
++++ b/modules/pci_deepx/include/dx_cdev_ctrl.h
+@@ -94,6 +94,8 @@ struct dx_dma_ioc_perf {
+ #define IOCTL_XDMA_ALIGN_GET	_IOR('q', 6, int)
+ 
+ void dx_pcie_interrupt_event(int dev_id);
++void dx_pcie_interrupt_event_abortable(int dev_id,
++				       bool (*should_abort)(void *), void *data);
+ void dx_cdev_ctrl_init(struct dx_dma_cdev *xcdev);
+ 
+ #endif /* __DX_CDEV_CTRL_H__ */
 diff --git a/modules/rt/dxrt_drv_message.c b/modules/rt/dxrt_drv_message.c
-index be86fb2..5b37be3 100644
+index be86fb2..dd91f7b 100644
 --- a/modules/rt/dxrt_drv_message.c
 +++ b/modules/rt/dxrt_drv_message.c
-@@ -2467,13 +2467,11 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
-             mutex_unlock(&dev->recovery_mutex);
-             return -ENODEV;
-         }
--        if (ret < 0)
-+        if (ret < 0) {
+@@ -1958,6 +1958,13 @@ unlock_msg:
+     return ret;
+ }
+ 
++static bool dxrt_event_wait_failed(void *data)
++{
++    struct dxdev *dev = data;
++
++    return atomic_read(&dev->dev_state) == DXRT_STATE_WAITING_USER;
++}
++
+ /*
+  * dxrt_handle_event - Report event to user (only accelator device)
+  * @dev: The deepx device on kernel structure
+@@ -1976,10 +1983,15 @@ static int dxrt_handle_event(struct dxdev* dev, dxrt_message_t* msg, struct dxrt
+     struct deepx_pcie_info info;
+     (void)ctx;
+ 
++    if (dxrt_event_wait_failed(dev))
++        return -EIO;
+     dev->error = 0;
+     pr_debug(MODULE_NAME "%d:%d %s: start to wait. error %d\n", num, current->tgid, __func__, dev->error);
+     {
+-        dx_pcie_dequeue_event_response(num, &dev_event);
++        dx_pcie_dequeue_event_response_abortable(num, &dev_event,
++                                                 dxrt_event_wait_failed, dev);
++        if (dxrt_event_wait_failed(dev))
++            return -EIO;
+         if (dev_event.event_type == DXRT_EVENT_ERROR) {
+             dev->error = dev_event.dx_rt_err.err_code;
+             dev->notify = NTFY_NONE;
+@@ -2077,6 +2089,7 @@ retry_after_recovery:
+         dev->event_wq,
+         (ctx && dx_pcie_detached(ctx->binding)) ||
+             dx_pcie_is_event_pending(num) ||
++            dxrt_event_wait_failed(dev) ||
+             atomic_read(&dev->recovering) ||
+             (ctx && atomic_read(&ctx->terminating)));
+     if (wait_ret == -ERESTARTSYS)
+@@ -2085,13 +2098,18 @@ retry_after_recovery:
+         return -ECANCELED;
+     if (ctx && dx_pcie_detached(ctx->binding))
+         return -ENODEV;
++    if (dxrt_event_wait_failed(dev))
++        return -EIO;
+     /* If woken by recovery starting, loop back and wait for it to finish
+      * instead of returning -ECANCELED to user-space. */
+     if (atomic_read(&dev->recovering))
+         goto retry_after_recovery;
+ 
+     /* Handle regular events */
+-    dx_pcie_dequeue_event_response(num, &dev_event);
++    dx_pcie_dequeue_event_response_abortable(num, &dev_event,
++                                             dxrt_event_wait_failed, dev);
++    if (dxrt_event_wait_failed(dev))
++        return -EIO;
+     if (dev_event.event_type == DXRT_EVENT_ERROR) {
+         dev->error = dev_event.dx_rt_err.err_code;
+         dev->notify = NTFY_NONE;
+@@ -2471,10 +2489,14 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
              pr_warn(MODULE_NAME "%d: %s: DMA channel reset error (%d)\n",
                  num, __func__, ret);
--
+ 
 -        if (ret == -EAGAIN) {
 -            /* recovering=1 and dev_state=RECOVERING are already set above;
 -             * leave them so the link-event bridge can drive the rest. */
-+            /* Leave recovery to the link-event bridge. The queues may
-+             * be inaccessible until the transport is restored. */
++        if (ret == -EAGAIN && state != DXRT_STATE_FW_HANG &&
++            state != DXRT_STATE_WAITING_USER) {
++            /* Hand off to the link bridge. Catch an UP that arrived
++             * while this request still owned recovery. */
              mutex_unlock(&dev->recovery_mutex);
++            smp_mb();
++            if (dx_pcie_ready(ctx->binding))
++                dxrt_link_event_notify(num, DX_PCIE_LINK_EV_UP, dev);
              return ret;
          }
-@@ -2554,8 +2552,6 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
+ 
+@@ -2487,6 +2509,14 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
+         /* 5. Reset response_pending counters */
+         dxrt_clear_all_pending(dev);
+ 
++        if (ret < 0) {
++            /* The transport may be inaccessible. Only software state
++             * and wait queues can be touched here. */
++            atomic_set(&dev->dev_state, DXRT_STATE_WAITING_USER);
++            dx_pcie_interrupt_event_wakeup(num);
++            goto wake_waiters;
++        }
++
+         /* 6. Disable and re-enable HW request queues (under mutex to
+          *    prevent collision with concurrent request submission) */
+         if (dev->request_queue) {
+@@ -2518,6 +2548,7 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
+             mutex_unlock(&dev->request_high_queue_mutex);
+         }
+ 
++wake_waiters:
+         /* 7. Wake up any threads waiting for responses or events
+          *    Waiters check dev->recovering and return -ENODATA/-ECANCELED */
+         for (i = 0; i <= MAX_PCIE_CH_NUM; i++)
+@@ -2554,9 +2585,7 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
          } else if (ret == 0) {
              ret = dxrt_wait_fw_reboot_complete(dev, msg, ctx);
          }
 -        /* else ret < 0: DMA reset failed, skip FW notify */
 -
-         /* 9. Clear recovering flag — normal operation resumes.
+-        /* 9. Clear recovering flag — normal operation resumes.
++        /* 9. Clear the recovering flag and finalize the result.
           *
           * If step 8 went through dxrt_wait_fw_reboot_complete() and
-@@ -2565,8 +2561,8 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
+          * recovery_ready_work ran, the work itself already set the terminal
+@@ -2565,8 +2594,8 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
           * overriding FW_HANG/PERM_FAIL with READY would mask a real
           * failure and let userspace continue against a broken FW.
           * Only finalize state when we're still in a transition state
@@ -153,3 +447,71 @@ index be86fb2..5b37be3 100644
          atomic_set(&dev->recovering, 0);
          state = atomic_read(&dev->dev_state);
          if (state == DXRT_STATE_RECOVERING ||
+diff --git a/modules/rt/dxrt_drv_recovery.c b/modules/rt/dxrt_drv_recovery.c
+index 1249ca1..3f60382 100644
+--- a/modules/rt/dxrt_drv_recovery.c
++++ b/modules/rt/dxrt_drv_recovery.c
+@@ -368,10 +368,17 @@ static void fw_send_stable_check(struct dxdev *dev)
+ /* Link-event bridge                                                  */
+ /* ------------------------------------------------------------------ */
+ 
++static bool dxrt_needs_manual_recovery(struct dxdev *dev, int state)
++{
++    return state == DXRT_STATE_WAITING_USER ||
++           (state == DXRT_STATE_FW_HANG &&
++            atomic_read(&dev->last_recovery_reason) == DX_RECOVERY_REASON_FW_TIMEOUT);
++}
++
+ void dxrt_link_event_notify(u32 dev_id, dx_pcie_link_event_t ev, void *data)
+ {
+     struct dxdev *dev = (struct dxdev *)data;
+-    int i;
++    int i, state;
+ 
+     if (!dev || dev->type == DX_STD)
+         return;
+@@ -388,8 +395,12 @@ void dxrt_link_event_notify(u32 dev_id, dx_pcie_link_event_t ev, void *data)
+         pr_info(MODULE_NAME "%d: link-down — blocking ioctls, waking waiters\n",
+             dev_id);
+ 
+-        if (atomic_read(&dev->dev_state) != DXRT_STATE_PERM_FAIL)
+-            atomic_set(&dev->dev_state, DXRT_STATE_RECOVERING);
++        state = atomic_read(&dev->dev_state);
++        if (dxrt_needs_manual_recovery(dev, state))
++            break;
++        if (state != DXRT_STATE_PERM_FAIL &&
++            atomic_cmpxchg(&dev->dev_state, state, DXRT_STATE_RECOVERING) != state)
++            break;
+         atomic_set(&dev->last_recovery_reason,
+             DX_RECOVERY_REASON_LINK_FLAP);
+ 
+@@ -422,9 +433,6 @@ void dxrt_link_event_notify(u32 dev_id, dx_pcie_link_event_t ev, void *data)
+         break;
+ 
+     case DX_PCIE_LINK_EV_UP:
+-        pr_info(MODULE_NAME "%d: link-up — scheduling readiness probe\n",
+-            dev_id);
+-
+         /*
+          * Refresh BAR-derived iomem pointers before scheduling the
+          * readiness worker.  An AER fatal + remove/re-probe cycle (or any
+@@ -439,7 +447,18 @@ void dxrt_link_event_notify(u32 dev_id, dx_pcie_link_event_t ev, void *data)
+ 
+         dx_pcie_set_init_completed(dev_id);
+ 
+-        atomic_set(&dev->dev_state, DXRT_STATE_TRANSPORT_OK);
++        /* Link repair alone cannot retire jobs left by a failed recovery.
++         * An in-flight manual request decides the next transition. */
++        state = atomic_read(&dev->dev_state);
++        if (dxrt_needs_manual_recovery(dev, state) ||
++            state == DXRT_STATE_PERM_FAIL ||
++            (state == DXRT_STATE_RECOVERING && mutex_is_locked(&dev->recovery_mutex)))
++            break;
++        if (atomic_cmpxchg(&dev->dev_state, state, DXRT_STATE_TRANSPORT_OK) != state)
++            break;
++
++        pr_info(MODULE_NAME "%d: link-up — scheduling readiness probe\n",
++            dev_id);
+         mod_delayed_work(system_freezable_power_efficient_wq,
+                          &dev->recovery_ready_work, 0);
+         break;

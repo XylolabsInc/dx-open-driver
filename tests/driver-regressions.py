@@ -72,15 +72,31 @@ static int probe_bars(struct pci_dev *pdev, struct dw_edma_pcie_data vsec_data,
                          "dx_pcie_mmio_safe", "dx_pcie_validate_link",
                          "dx_dma_quiesce_for_link_down", "dx_dma_full_reinit",
                          "dx_link_health_start", "dx_link_health_stop")
-    yield from functions(pcie / "dw-edma-v0-core.c", "dx_restore_pci_state")
+    yield """
+static void probe_publish(struct dw_edma *dw)
+{
+""" + section(probe, "\tatomic_set(&dw->dev_state, DX_DEV_LIVE);",
+              '\n\tpci_info(pdev, "[%s] Probe Done!!') + "}\n"
+    yield from functions(pcie / "dw-edma-v0-core.c", "dx_restore_pci_state",
+                         "dw_edma_v0_core_pcie_reset")
     yield from functions(pcie / "dw-edma-pcie.c", "dx_dma_quiesce_channels",
                          "dx_dma_quiesce", "dx_dma_pcie_remove",
                          "dx_dma_reinit_hw", "dx_dma_pcie_reset_done")
     yield from functions(pcie / "dw-edma-thread.c", "dw_edma_wait_done")
-    yield from functions(pcie / "dx_sgdma.c", "dx_pcie_reset_dma_channels")
-    yield from functions(rt / "dxrt_drv_message.c", "dxrt_recovery_device")
+    yield from functions(pcie / "dx_sgdma.c", "dx_pcie_reset_dma_channels",
+                         "dx_sgdma_ready_for_channel_alloc")
+    yield from functions(pcie / "dx_cdev_events.c", "dx_pcie_interrupt_event_abortable",
+                         "dx_pcie_interrupt_event_wakeup")
     yield from functions(pcie / "dx_message.c", "dx_pcie_set_message_ram_offs",
-                         "dx_pcie_get_request_queue", "dx_notify_addr", "dx_fast_notify")
+                         "dx_pcie_get_request_queue", "dx_notify_addr", "dx_fast_notify",
+                         "dx_pcie_dequeue_event_response_abortable",
+                         "dx_pcie_clear_event_response", "dx_pcie_is_event_pending")
+    yield from functions(rt / "dxrt_drv_cdev.c", "dxrt_dev_open")
+    yield from functions(rt / "dxrt_drv_message.c", "dxrt_clear_all_pending")
+    yield from functions(rt / "dxrt_drv_recovery.c", "dxrt_needs_manual_recovery",
+                         "dxrt_link_event_notify")
+    yield from functions(rt / "dxrt_drv_message.c", "dxrt_dev_state_errno", "dxrt_recovery_device",
+                         "dxrt_event_wait_failed", "dxrt_handle_event", "dxrt_handle_event_v2")
 
 
 def main():

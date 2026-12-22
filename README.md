@@ -130,7 +130,7 @@ Outputs:
 
 - `driver/prepare.sh OUT` writes the patched `modules/` tree, `dkms.conf` and `release.ver` to `OUT`.
 - `driver/build.sh OUT` adds `OUT/dx_dma.ko` and `OUT/dxrt_driver.ko`.
-- `install.sh` puts the DKMS source in `/usr/src/dxm1-open-3.2.2` and the modules under `/lib/modules/$(uname -r)/updates/dkms/` (it prints their paths at the end). DKMS keeps its build log in `/var/lib/dkms/dxm1-open/3.2.2/build/make.log`. The device nodes are `/dev/dxrt*` and `/dev/dx_dma*`.
+- `install.sh` puts the DKMS source in `/usr/src/dxm1-open-3.2.3` and the modules under `/lib/modules/$(uname -r)/updates/dkms/` (it prints their paths at the end). DKMS keeps its build log in `/var/lib/dkms/dxm1-open/3.2.3/build/make.log`. The device nodes are `/dev/dxrt*` and `/dev/dx_dma*`.
 - Without `DX_SOURCE` or DEEPX's `/usr/src/dxrt-driver-dkms-2.7.0-2` tree, the scripts clone upstream into `${TMPDIR:-/tmp}/dx-upstream-v270.*` and delete it on exit.
 
 ### Slow start (for humans)
