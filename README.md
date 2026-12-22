@@ -33,7 +33,7 @@ Set up https://github.com/XylolabsInc/dx-open-driver for me.
 2. Run the prerequisite checks and tell me what is missing before you install anything.
 3. Follow "Quickstart (for agents)" in the README with the release it names: apply the patches to a fresh copy of the upstream driver without installing anything.
 4. Run the smoke test. It should end with:
-   PACKAGE_VERSION="3.2.2"
+   PACKAGE_VERSION="3.2.3"
 5. Show me the real output, say whether it matches, and list what you installed and where.
 Ask me before you use sudo, install or load a driver, or open a card.
 ```
@@ -62,28 +62,28 @@ lspci -d 1ff4:0100                            # needs the device: one line per D
 ```
 
 On Ubuntu, `sudo apt install dkms git build-essential "linux-headers-$(uname -r)" kmod psmisc pciutils`
-installs the missing tools. We test with card firmware 2.7.6; read it after
+installs the missing tools. We test with card firmware 2.7.6 and 2.8.1; read it after
 the install below.
 
-Clone the `v0.1.1` release and DEEPX's upstream driver at its pinned
+Clone the `v0.1.2` release and DEEPX's upstream driver at its pinned
 `v2.7.0` tag:
 
 ```sh
 git clone --depth 1 --branch v2.7.0 https://github.com/DEEPX-AI/dx_rt_npu_linux_driver.git
 export DX_SOURCE="$PWD/dx_rt_npu_linux_driver"
-git clone --branch v0.1.1 --depth 1 https://github.com/XylolabsInc/dx-open-driver.git
+git clone --branch v0.1.2 --depth 1 https://github.com/XylolabsInc/dx-open-driver.git
 cd dx-open-driver
 ```
 
 Smoke test without root, a card or kernel headers. It copies the upstream
-tree and applies the nine patches in `driver/patches/` with
+tree and applies the ten patches in `driver/patches/` with
 `git apply --check --whitespace=error-all`, stopping at the first failure:
 
 ```sh
 out=$(mktemp -d) && bash driver/prepare.sh "$out" && grep '^PACKAGE_VERSION' "$out/dkms.conf"
 ```
 
-Expected output: `PACKAGE_VERSION="3.2.2"`. The patched tree is in the folder
+Expected output: `PACKAGE_VERSION="3.2.3"`. The patched tree is in the folder
 `echo "$out"` prints; delete it when you are done.
 
 Module build. It needs the headers for the running kernel, but no root and
@@ -125,8 +125,6 @@ Common failures:
 - `Expected <DX_SOURCE>/modules/rt/dxrt_drv.c (DEEPX-AI/dx_rt_npu_linux_driver v2.7.0).` → point `DX_SOURCE` at a `v2.7.0` checkout.
 - `Build directory must be empty` → pass a new `mktemp -d` directory.
 - `EIO` on every client after a firmware timeout → [recover the card](#recover-from-eio); do not reload `dxrt_driver`.
-
-The paths below use the DKMS version built by this branch.
 
 Outputs:
 
@@ -191,7 +189,7 @@ reboot. See [recovery and reset](docs/recovery-and-reset.md).
 | --- | --- | --- |
 | 3.0.0 | 3 (`EXEC_SYNC`, `EXEC_BATCH`) | Synchronous |
 | 3.1.0 | 3 (lower dispatch latency) | Synchronous |
-| 3.2.2–3.2.3 | 3 + ABI 4 (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) | Synchronous `Session` by default; opt-in `--async-reap`, `Session::run_chain`, and `dx_uapi` probes |
+| 3.2.2, 3.2.3 | 3 + ABI 4 (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) | Synchronous `Session` by default; opt-in `--async-reap`, `Session::run_chain`, and `dx_uapi` probes |
 
 ## Documentation
 
