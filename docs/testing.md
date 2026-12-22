@@ -12,6 +12,7 @@
 | 0003 | Silicon paired dispatch/decode timing; twenty `SIGKILL` runs, error replies on both reply paths, two abandoned transfers/direction; every next session passed on call 1. |
 | 0004 | 3.2.0 builds on Linux `7.0.0-48-generic`; offline UBSan harness (reordering, bad/dup waits, refill, close drain, chains, SG fallback/quarantine) and emulated endpoint (ENOMEM, byte parity). |
 | 0005 to 0009 | Clean nine-patch apply on v2.7.0; static review of ABI 3/4 caps, opt-in/bounded SG, error retirement and lock release, reset ordering, failed status reads, ACK cleanup. Live repeat-fault/reclaim open. |
+| 0010 | Both modules built with `W=1` and sparse against kernel.org 7.3.10 and 6.12.123. The build on 7.3.10 uses `strscpy` for IRQ names. The stub suite covers the high-queue address, both doorbells, and the recovery cases below. |
 
 Links: [changes-from-upstream.md](changes-from-upstream.md), [3.1.0 patch from the fault test, in v0.1.0](https://github.com/XylolabsInc/dx-open-driver/blob/v0.1.0/driver/patches/0003-dxm1-dispatch-latency.patch).
 
@@ -19,9 +20,35 @@ Links: [changes-from-upstream.md](changes-from-upstream.md), [3.1.0 patch from t
 
 Run `make test-driver DX_SOURCE=/path/to/dx_rt_npu_linux_driver` with Python 3
 and a C compiler. The test stages the full patch series and compiles the driver
-functions under test with PCI, DMA, and kernel stubs. It checks remove and DMA
-drain order, file lifetime, runtime PM, repeat and failed recovery, upstream
-link status, the V3 high queue, and BAR mapping errors.
+functions under test with PCI, DMA, and kernel stubs. The 30 cases cover remove
+and DMA drain order, file lifetime, runtime PM, PCI restore, link detection,
+BAR mapping, queue addressing, and recovery.
+
+The assertions below failed when the corresponding behavior was disabled.
+All 23 source mutations were rejected, including the five from the second review
+that passed the previous suite.
+
+| Stub check | Mutation that failed |
+| --- | --- |
+| 12 | Return `EIO` from a fenced event ioctl, or reject an event at the transport gate. |
+| 17 | Skip cleanup in a fenced state, leave the epoch or event queue intact, or skip the PCI IRQ wake when its flag is set. |
+| 18 | Give up on a state transition after a failed compare-and-exchange. |
+| 19 | Remove detach from the legacy IRQ wait predicate. |
+| 20 | Enter a blocking PCI IRQ wait after another reader drains the V2 event queue. |
+| 21 | Treat an all-ones queue handshake as a firmware timeout. |
+| 22 | Remove `FW_HANG` from the link-down fence. |
+| 23 | Hand a fenced manual recovery to the link worker on `EAGAIN`, including when only `PERM_FAIL` is exempted. |
+| 24 | Return on mid-recovery detach before finalizing state. |
+| 25 | Apply in-place link rules to a fresh binding, or lift `PERM_FAIL` on probe. |
+| 26 | Omit the UP recheck after the manual recovery mutex is released. |
+| 27 | Wake readers before publishing `WAITING_USER` on a failed reset. |
+| 28 | Skip the legacy IRQ wake after a firmware reboot timeout. |
+| 29 | Count all ones as a mailbox drop, or skip the initial mailbox readiness check. |
+| 30 | Fence on a readiness probe’s transport error, or accept all-ones mailbox flags. |
+
+The stub suite exercises driver state and wait predicates. Hardware checks
+still include real firmware and reset timing, eDMA drain on physical removal,
+and byte-exact inference after a short link loss or a replug during decoding.
 
 ## Dispatch latency
 

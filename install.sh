@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-# One-command DKMS installer and status helper for dx-open-driver (dxm1-open 3.2.3).
+# One-command DKMS installer and status helper for dx-open-driver (dxm1-open 3.2.4).
 set -euo pipefail
 
 HERE=$(cd -- "$(dirname -- "$0")" && pwd)

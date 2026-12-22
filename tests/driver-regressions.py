@@ -89,14 +89,22 @@ static void probe_publish(struct dw_edma *dw)
                          "dx_pcie_interrupt_event_wakeup")
     yield from functions(pcie / "dx_message.c", "dx_pcie_set_message_ram_offs",
                          "dx_pcie_get_request_queue", "dx_notify_addr", "dx_fast_notify",
+                         "dx_pcie_try_dequeue_event_response",
                          "dx_pcie_dequeue_event_response_abortable",
                          "dx_pcie_clear_event_response", "dx_pcie_is_event_pending")
-    yield from functions(rt / "dxrt_drv_cdev.c", "dxrt_dev_open")
+    yield from functions(rt / "dxrt_drv_dl.c", "dx_dlmsg_ready_status",
+                         "dx_dlmsg_mailbox_state", "dx_dlmsg_wait_mailbox_ready")
+    yield from functions(rt / "dxrt_drv_cdev.c", "dxrt_dev_open", "dxrt_dev_message")
     yield from functions(rt / "dxrt_drv_message.c", "dxrt_clear_all_pending")
     yield from functions(rt / "dxrt_drv_recovery.c", "dxrt_needs_manual_recovery",
                          "dxrt_link_event_notify")
-    yield from functions(rt / "dxrt_drv_message.c", "dxrt_dev_state_errno", "dxrt_recovery_device",
-                         "dxrt_event_wait_failed", "dxrt_handle_event", "dxrt_handle_event_v2")
+    yield from functions(rt / "dxrt_drv_message.c", "dxrt_dev_state_errno",
+                         "dxrt_wait_fw_reboot_complete", "dxrt_recovery_device",
+                         "dxrt_event_wait_stopped", "dxrt_handle_event", "dxrt_handle_event_v2")
+    yield from functions(rt / "dxrt_fast.inc", "fast_alive", "fast_timeout",
+                         "fast_poll_word", "fast_lock")
+    yield from functions(rt / "dxrt_drv_recovery.c", "dxrt_wait_fw_reboot_mailbox_cycle",
+                         "dxrt_forget_fast_acks", "dxrt_recovery_ready_work_fn")
 
 
 def main():

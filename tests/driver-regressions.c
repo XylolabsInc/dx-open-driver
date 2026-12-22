@@ -20,6 +20,7 @@ typedef int wait_queue_head_t;
 
 #define __iomem
 #define BIT(n) (1U << (n))
+#define U8_MAX UINT8_MAX
 #define U16_MAX UINT16_MAX
 #define U32_MAX UINT32_MAX
 #define GFP_KERNEL 0
@@ -43,21 +44,34 @@ typedef int wait_queue_head_t;
 #define DX_LINK_VALIDATION_TIMEOUT_MS 300
 #define DX_RECOVERY_REASON_FW_TIMEOUT 1
 #define DX_RECOVERY_REASON_LINK_FLAP 2
+#define DX_RECOVERY_REASON_CPU_RESET 3
+#define DX_RECOVERY_REASON_FW_UPDATE 4
+#define DX_RECOVERY_REASON_FW_UPDATE_NODLMSG 5
 #define DX_RECOVERY_STARTED 1
+#define DX_RECOVERY_DONE 2
+#define DX_RECOVERY_FW_HANG 3
 #define MAX_PCIE_CH_NUM 3
 #define MAX_DEV_NUM 8
 #define NSEC_PER_USEC 1000
+#define NSEC_PER_SEC 1000000000ULL
 #define MODULE_NAME "dxrt"
 #define DX_EVENT_QUEUE_SIZE 2
 #define DXRT_MOD_VERSION_NUMBER 1
 #define DXRT_RUNTIME_VERSION_SUFFIX "stub"
 #define __user
 #define __free(name) __attribute__((cleanup(end_io)))
+#define DX_DLMSG_READY_MAGIC 0x52454144
+#define DX_DLMSG_READY_VERSION 1
+#define DX_DLMSG_READY_REQUIRED BIT(3)
+#define DXRT_FW_CMD_ACK_WINDOW_MS 2000
+#define DXRT_FW_REBOOT_ACK_WINDOW_MS 2000
+#define FAST_OPT_SUBMIT BIT(0)
+#define ERR_FW_TIMEOUT 300
 
 enum dx_link_state { DX_LINK_UNKNOWN, DX_LINK_UP, DX_LINK_DOWN,
                      DX_LINK_RECOVERING, DX_LINK_DEGRADED };
 enum { DX_DEV_LIVE, DX_DEV_AER_RESET, DX_DEV_RECOVERING, DX_DEV_REMOVING };
-enum { DX_PCIE_LINK_EV_DOWN, DX_PCIE_LINK_EV_UP };
+enum { DX_PCIE_LINK_EV_DOWN, DX_PCIE_LINK_EV_UP, DX_PCIE_LINK_EV_PROBE };
 enum { DX_NORMAL_QUEUE0, DX_NORMAL_QUEUE1, DX_NORMAL_QUEUE2, DX_HIGH_QUEUE };
 enum { DX_STD, DX_ACC };
 typedef enum { DXRT_STATE_READY, DXRT_STATE_RECOVERING,
@@ -66,6 +80,9 @@ typedef enum { DXRT_STATE_READY, DXRT_STATE_RECOVERING,
 typedef int dx_pcie_link_event_t;
 enum { DXRT_EVENT_ERROR = 1 };
 enum { ERR_NONE, NTFY_NONE };
+enum { DX_RTOS = 3 };
+enum { DXRT_CMD_EVENT, DXRT_CMD_EVENT_V2, DXRT_CMD_SCHEDULE, DX_SCHED_DELETE };
+enum { DX_FT_SUB_FULL, DX_FT_SUB_LOCKBELL, DX_FT_SUB_LOCKED };
 
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, value) ((x) = (value))
@@ -91,16 +108,26 @@ enum { ERR_NONE, NTFY_NONE };
 #define pr_err(...) ((void)0)
 #define pr_debug(...) ((void)0)
 #define pr_warn_ratelimited(...) ((void)0)
+#define pr_err_ratelimited(...) ((void)0)
 #define dbg_irq(...) ((void)0)
 #define pci_info(pdev, ...) ((void)(pdev))
 #define pci_err(pdev, ...) ((void)(pdev))
 #define kfree(ptr) mock_free(ptr)
 #define kzalloc(size, flags) calloc(1, size)
 
+static void (*on_cmpxchg)(int *);
+
 static int atomic_cmpxchg(int *p, int old, int value)
 {
-    int previous = *p;
+    int previous;
 
+    if (on_cmpxchg) {
+        void (*hook)(int *) = on_cmpxchg;
+
+        on_cmpxchg = NULL;
+        hook(p);
+    }
+    previous = *p;
     if (previous == old)
         *p = value;
     return previous;
@@ -129,6 +156,8 @@ struct pci_dev {
 struct kref { int count; };
 struct completion { bool done; };
 struct mutex { bool locked; };
+struct work_struct { int unused; };
+struct delayed_work { struct work_struct work; };
 struct dma_chan { struct dw_edma_chan *channel; };
 struct virt_dma_chan { int lock; };
 struct dw_edma_chan {
@@ -199,13 +228,25 @@ struct dw_edma_pcie_data {
     int user_reg_cnt, wr_ch_cnt, rd_ch_cnt;
 };
 
-typedef struct { u32 enable; } dxrt_queue_t;
-typedef struct { void *data; } dxrt_message_t;
+typedef struct {
+    u32 enable, irq_done, flag, access, elem_size, max_count;
+    u32 buffer[32];
+} dxrt_queue_t;
+typedef struct { u32 size; int cmd, sub_cmd; void *data; } dxrt_message_t;
+typedef struct { u32 data[8]; } dxrt_device_message_t;
+typedef struct { u32 unused; } dxrt_request_acc_t;
+typedef struct {
+    u32 ready_magic, ready_flags;
+    u16 ready_version;
+    u8 bt_step;
+} dx_download_msg;
+struct dx_fast_state { int epoch; u32 geom_gen, geom_ok, capacity[3]; };
 struct inode { int minor; int *i_cdev; };
 struct file { struct inode *f_inode; void *private_data; };
 struct dxrt_file_ctx {
     struct dw_edma *binding;
     struct dxdev *dx;
+    struct dx_fast_state *fast;
     int terminating, owner_tgid, fast_gate;
 };
 struct dxdev {
@@ -213,9 +254,14 @@ struct dxdev {
     struct { int req_id; } response;
     struct { int irq_event; } *npu;
     int id, type, dev_state, recovering, last_recovery_reason, recovery_epoch;
-    int response_pending[MAX_PCIE_CH_NUM + 1], recovery_ready_work;
+    int response_pending[MAX_PCIE_CH_NUM + 1], sched_gen;
+    int recovery_count, recovery_fail_count;
+    u64 last_recovery_jiffies;
+    struct delayed_work recovery_ready_work;
     struct mutex recovery_mutex, request_queue_mutex, request_queue1_mutex;
-    struct mutex request_queue2_mutex, request_high_queue_mutex;
+    struct mutex request_queue2_mutex, request_high_queue_mutex, msg_lock;
+    void *msg;
+    dx_download_msg *dl;
     dxrt_queue_t *request_queue, *request_queue1, *request_queue2, *request_high_queue;
     bool fast_ack_due[3];
     wait_queue_head_t response_wq[MAX_PCIE_CH_NUM + 1], event_wq;
@@ -224,12 +270,21 @@ struct dxdev {
 static struct dw_edma *binding;
 static struct dw_edma_info *waiter;
 static struct dxdev *link_client;
-static int identity_frees, down_events, up_events, engine_stops, dma_removes;
+static int identity_frees, down_events, up_events, probe_events, engine_stops, dma_removes;
 static int registry_purges, health_delay, reinit_result, endpoint_reset_result;
-static int stale_responses, firmware_reboots, readiness_probes, quiesced;
-static bool use_sbr, notify_up_during_reset;
+static int stale_responses, firmware_reboots, readiness_probes, quiesced, scheduler_clears;
+static int readiness_delay, ping_result, fw_timeout_events, device_inits;
+static bool use_sbr, notify_up_during_reset, init_completed;
 static void (*on_wait)(void);
+static void (*on_wait_return)(wait_queue_head_t *);
+static void (*on_wake)(wait_queue_head_t *);
+static void (*on_sleep)(unsigned int);
+static void (*on_reboot_command)(void);
+static void (*on_channel_status)(void);
+static void (*before_unlock)(struct mutex *);
+static wait_queue_head_t *expected_wait_queue;
 static unsigned long jiffies;
+static u64 clock_step = 1;
 static unsigned int writes, mapped_bars;
 static int failed_bar = -1;
 
@@ -259,7 +314,13 @@ static void init_completion(struct completion *c) { c->done = false; }
 static void complete(struct completion *c) { c->done = true; }
 static void wait_for_completion(struct completion *c);
 static void mutex_lock(struct mutex *lock) { assert(!lock->locked); lock->locked = true; }
-static void mutex_unlock(struct mutex *lock) { assert(lock->locked); lock->locked = false; }
+static void mutex_unlock(struct mutex *lock)
+{
+    assert(lock->locked);
+    if (before_unlock)
+        before_unlock(lock);
+    lock->locked = false;
+}
 static bool mutex_is_locked(struct mutex *lock) { return lock->locked; }
 static bool atomic_add_unless(int *value, int delta, int unless)
 {
@@ -365,13 +426,20 @@ static void *pcim_iomap_region(struct pci_dev *pdev, int bar, const char *name)
 #define PTR_ERR(ptr) ((intptr_t)(ptr))
 #define dev_err_probe(dev, err, ...) ((void)(dev), (err))
 
-static void wake_up(wait_queue_head_t *wq) { (*wq)++; }
+static void wake_up(wait_queue_head_t *wq)
+{
+    (*wq)++;
+    if (on_wake)
+        on_wake(wq);
+}
 #define wake_up_interruptible(wq) wake_up(wq)
 void dxrt_link_event_notify(u32 id, dx_pcie_link_event_t event, void *data);
 static void dx_pcie_notify_link_event(int id, int event)
 {
     if (event == DX_PCIE_LINK_EV_DOWN)
         down_events++;
+    else if (event == DX_PCIE_LINK_EV_PROBE)
+        probe_events++;
     else {
         assert(event == DX_PCIE_LINK_EV_UP);
         up_events++;
@@ -380,37 +448,65 @@ static void dx_pcie_notify_link_event(int id, int event)
         dxrt_link_event_notify(id, event, link_client);
 }
 static void dx_pcie_send_stable_check(int id) {}
-static void dx_pcie_set_init_completed(int id) {}
+static void dx_pcie_set_init_completed(int id) { init_completed = true; }
+static bool dx_pcie_test_and_clear_init_completed(int id)
+{
+    bool old = init_completed;
+
+    init_completed = false;
+    return old;
+}
+static void dxrt_device_init(struct dxdev *dev) { device_inits++; }
+static int down_read_trylock(int *gate) { return 1; }
+static void up_read(int *gate) {}
+static bool dxrt_fast_busy(struct dxrt_file_ctx *ctx) { return false; }
 static void flush_workqueue(void *wq) {}
 #define system_freezable_power_efficient_wq NULL
 #define cancel_delayed_work_sync(work) ((void)(work))
 #define cancel_work_sync(work) ((void)(work))
 #define cancel_delayed_work(work) ((void)(work))
 #define queue_delayed_work(wq, work, delay) (health_delay = (delay))
-#define mod_delayed_work(wq, work, delay) (readiness_probes++)
+#define mod_delayed_work(wq, work, delay) (readiness_delay = (delay), readiness_probes++)
 #define msecs_to_jiffies(ms) ((unsigned long)(ms))
 #define time_before(a, b) ((a) < (b))
+#define time_after(a, b) ((a) > (b))
 #define time_after_eq(a, b) ((a) >= (b))
-static void msleep(unsigned int ms) { jiffies += ms; }
-static u64 ktime_get_ns(void) { return jiffies++; }
+static void msleep(unsigned int ms)
+{
+    jiffies += ms;
+    if (on_sleep)
+        on_sleep(ms);
+}
+static int msleep_interruptible(unsigned int ms) { msleep(ms); return 0; }
+static u64 ktime_get_ns(void) { jiffies += clock_step; return jiffies; }
 #define fatal_signal_pending(task) false
 #define need_resched() false
 #define cpu_relax() ((void)0)
+#define udelay(usecs) ((void)(usecs))
 #define min(a, b) ((a) < (b) ? (a) : (b))
 #define wait_event_timeout(wq, condition, wait) ((condition) ? (long)(wait) : (msleep(wait), 0L))
 #define wait_event_interruptible_timeout(wq, condition, wait) wait_event_timeout(wq, condition, wait)
 
-static void deliver_wait_hook(void)
+static void deliver_wait_hook(wait_queue_head_t *wq)
 {
     void (*hook)(void) = on_wait;
 
     assert(hook);
+    assert(!expected_wait_queue || expected_wait_queue == wq);
     on_wait = NULL;
     hook();
 }
 
+static int finish_wait(wait_queue_head_t *wq)
+{
+    if (on_wait_return)
+        on_wait_return(wq);
+    return 0;
+}
+
 #define wait_event_interruptible(wq, condition) \
-    ((condition) ? 0 : (deliver_wait_hook(), assert(condition), 0))
+    ((condition) ? finish_wait(&(wq)) : \
+     (deliver_wait_hook(&(wq)), assert(condition), finish_wait(&(wq))))
 
 static void xpdev_release_interfaces(void *xpdev) {}
 static void dx_dma_sysfs_device_remove(struct pci_dev *pdev) {}
@@ -448,6 +544,12 @@ static int dw_edma_v0_core_edma_restore(struct dw_edma *dw) { return reinit_resu
 static int dmaengine_terminate_all(struct dma_chan *chan) { return 0; }
 static int dw_edma_v0_core_ch_status_checked(struct dw_edma_chan *chan, u32 *status)
 {
+    if (on_channel_status) {
+        void (*hook)(void) = on_channel_status;
+
+        on_channel_status = NULL;
+        hook();
+    }
     if (chan->hw_status == U32_MAX)
         return -ENODEV;
     *status = chan->hw_status;
@@ -479,7 +581,12 @@ static void vchan_get_all_descriptors(struct virt_dma_chan *chan, struct list_he
 static void vchan_dma_desc_free_list(struct virt_dma_chan *chan, struct list_head *list) {}
 
 static void writel(u32 value, void *addr) { *(u32 *)addr = value; writes++; }
-static void clear_queue_list(struct dxdev *dev) {}
+static u32 readl(const u32 *addr) { return *addr; }
+#define dx_read8(base, type, member) ((base)->member)
+#define dx_read32(base, type, member) ((base)->member)
+#define DX_FIELD_ADDR(base, type, member) (&(base)->member)
+static u16 readw(const u16 *addr) { return *addr; }
+static void clear_queue_list(struct dxdev *dev) { scheduler_clears++; }
 static void dx_pcie_clear_response_queue(int id) { stale_responses = 0; }
 static void emit_recovery_event(struct dxdev *dev, int event, int reason) {}
 static void dx_pcie_get_driver_info(struct deepx_pcie_info *info, int id)
@@ -497,11 +604,41 @@ static ssize_t strscpy(char *to, const char *from, size_t size)
 }
 static void dxrt_disable_queue(dxrt_queue_t *q) { writel(0, &q->enable); }
 static void dxrt_enable_queue(dxrt_queue_t *q) { writel(1, &q->enable); }
-static int dxrt_wait_fw_reboot_complete(struct dxdev *dev, dxrt_message_t *msg,
-                                       struct dxrt_file_ctx *ctx)
+static int dxrt_is_queue_full(dxrt_queue_t *q) { return 0; }
+static void dxrt_lock_queue(dxrt_queue_t *q) { q->access = 1; }
+static void dx_ft_stamp(int id, int event) {}
+static void dx_pcie_enqueue_event_response(int id, int reason)
+{
+    assert(reason == ERR_FW_TIMEOUT);
+    fw_timeout_events++;
+}
+
+#define DXRT_MSG_DATA_ADDR(dev) ((dev)->msg)
+#define to_delayed_work(ptr) container_of(ptr, struct delayed_work, work)
+#define reason_str(reason) "recovery"
+static unsigned int dxrt_dlmsg_ready_timeout_ms = 60, dxrt_ping_timeout_ms = 20;
+static int dxrt_copy_from_user_io(int num, void *to, void *from, int size) { return 0; }
+static void dxrt_msg_to_dev(struct dxdev *dev, dxrt_message_t *msg) {}
+static void dx_pcie_notify_msg_to_device(int id)
 {
     firmware_reboots++;
-    return 0;
+    if (on_reboot_command)
+        on_reboot_command();
+}
+static int fw_ping_probe(struct dxdev *dev, unsigned int ms, int epoch) { return ping_result; }
+static int dxrt_wait_fw_reboot_legacy_settle(struct dxdev *dev, int epoch, const char *tag) { return 0; }
+static void fw_send_stable_check(struct dxdev *dev) {}
+static bool perm_fail_check(struct dxdev *dev) { return false; }
+static void dxrt_recovery_ready_work_fn(struct work_struct *work);
+static void flush_delayed_work(struct delayed_work *work) { dxrt_recovery_ready_work_fn(&work->work); }
+static int dxrt_handle_event(struct dxdev *dev, dxrt_message_t *msg, struct dxrt_file_ctx *ctx);
+static int dxrt_handle_event_v2(struct dxdev *dev, dxrt_message_t *msg, struct dxrt_file_ctx *ctx);
+static int message_handler_general(struct dxdev *dev, dxrt_message_t *msg, struct dxrt_file_ctx *ctx)
+{
+    if (msg->cmd == DXRT_CMD_EVENT)
+        return dxrt_handle_event(dev, msg, ctx);
+    assert(msg->cmd == DXRT_CMD_EVENT_V2);
+    return dxrt_handle_event_v2(dev, msg, ctx);
 }
 
 #include "driver-under-test.h"
@@ -570,9 +707,9 @@ static void test_lifetime(void)
     identity_frees = 0;
     assert(probe_binding(&pdev, &file_binding) == 0);
     binding = file_binding;
-    up_events = 0;
+    probe_events = 0;
     probe_publish(binding);
-    assert(binding->published && dx_pcie_ready(binding) && up_events == 1);
+    assert(binding->published && dx_pcie_ready(binding) && probe_events == 1);
     assert(dxrt_dev_open(&inode, &file) == 0);
     ctx = file.private_data;
     assert(ctx->binding == file_binding && file_binding->lifetime.count == 2);
@@ -654,10 +791,37 @@ struct recovery_fixture {
     struct dx_edma_irq irq;
     struct dx_pcie_msg mailbox;
     struct dxrt_file_ctx ctx;
+    struct dx_fast_state fast;
     struct dxdev dev;
     dxrt_queue_t queue;
     dxrt_message_t msg;
+    dx_download_msg dl;
+    u32 doorbells[0x40 / sizeof(u32)];
 };
+
+static void ready_mailbox(struct recovery_fixture *fixture)
+{
+    fixture->dl = (dx_download_msg) {
+        .bt_step = DX_RTOS, .ready_magic = DX_DLMSG_READY_MAGIC,
+        .ready_version = DX_DLMSG_READY_VERSION, .ready_flags = DX_DLMSG_READY_REQUIRED,
+    };
+    fixture->dev.dl = &fixture->dl;
+    fixture->dev.msg = &fixture->msg;
+}
+
+static void finish_firmware_boot(unsigned int ms)
+{
+    assert(ms == 20);
+    link_client->dl->bt_step = DX_RTOS;
+    link_client->dl->ready_flags = DX_DLMSG_READY_REQUIRED;
+    on_sleep = NULL;
+}
+
+static void firmware_reboots_in_stub(void)
+{
+    link_client->dl->ready_flags = 0;
+    on_sleep = finish_firmware_boot;
+}
 
 static void init_recovery(struct recovery_fixture *fixture, bool health)
 {
@@ -676,19 +840,34 @@ static void init_recovery(struct recovery_fixture *fixture, bool health)
         .last_recovery_reason = DX_RECOVERY_REASON_FW_TIMEOUT,
         .request_high_queue = &fixture->queue,
     };
-    fixture->ctx = (struct dxrt_file_ctx) { .binding = &fixture->dw };
+    ready_mailbox(fixture);
+    fixture->ctx = (struct dxrt_file_ctx) { .binding = &fixture->dw, .dx = &fixture->dev };
+    fixture->mailbox.notify = fixture->doorbells;
     binding = &fixture->dw;
+    binding->dx_ver = 3;
+    dx_dev_publish(binding);
     link_client = &fixture->dev;
     stale_responses = firmware_reboots = readiness_probes = quiesced = 0;
-    down_events = up_events = 0;
-    endpoint_reset_result = 0;
-    use_sbr = notify_up_during_reset = false;
+    down_events = up_events = probe_events = scheduler_clears = 0;
+    endpoint_reset_result = fw_timeout_events = ping_result = device_inits = 0;
+    use_sbr = notify_up_during_reset = init_completed = false;
+    on_wait = on_channel_status = NULL;
+    on_sleep = NULL;
+    on_reboot_command = firmware_reboots_in_stub;
+    on_wait_return = on_wake = NULL;
+    expected_wait_queue = NULL;
     writes = 0;
 }
 
 static int recover(struct recovery_fixture *fixture)
 {
-    return dxrt_recovery_device(&fixture->dev, &fixture->msg, &fixture->ctx);
+    struct dw_edma *dw = dx_pcie_io_begin(fixture->dev.id, &fixture->dw);
+    int ret;
+
+    assert(dw == &fixture->dw);
+    ret = dxrt_recovery_device(&fixture->dev, &fixture->msg, &fixture->ctx);
+    dx_pcie_io_end(dw);
+    return ret;
 }
 
 static void finish_recovery(void)
@@ -743,32 +922,382 @@ static void test_manual_recovery(bool health)
 
 static struct recovery_fixture *waiting_fixture;
 
-static void fail_event_wait(void)
+static void deliver_error_event(void)
 {
-    assert(recover(waiting_fixture) == -EIO);
-    /* Another legacy waiter can consume the IRQ flag before this one runs. */
+    struct dx_pcie_msg *mailbox = &waiting_fixture->mailbox;
+
+    mailbox->event_queue.count = 1;
+    mailbox->event_queue.entries[0].event_type = DXRT_EVENT_ERROR;
+    mailbox->event_queue.entries[0].dx_rt_err.err_code = ERR_FW_TIMEOUT;
+    dx_pcie_interrupt_event_wakeup(0);
+    wake_up_interruptible(&waiting_fixture->dev.event_wq);
+}
+
+static void test_fenced_events_sleep(void)
+{
+    const int commands[] = { DXRT_CMD_EVENT, DXRT_CMD_EVENT_V2 };
+
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
+        struct recovery_fixture fixture;
+        dx_pcie_dev_event_t event = {};
+
+        init_recovery(&fixture, true);
+        fixture.dev.dev_state = DXRT_STATE_WAITING_USER;
+        fixture.dw.link_state = DX_LINK_DOWN;
+        fixture.msg.cmd = commands[i];
+        fixture.msg.data = &event;
+        init_completed = true;
+        waiting_fixture = &fixture;
+        expected_wait_queue = i ? &fixture.dev.event_wq : &fixture.irq.user_irqs[0].events_wq;
+        on_wait = deliver_error_event;
+        assert(dxrt_dev_message(&fixture.ctx, &fixture.msg) == 0);
+        assert(!on_wait && event.dx_rt_err.err_code == ERR_FW_TIMEOUT);
+        assert(!device_inits && init_completed);
+        finish_recovery();
+    }
+}
+
+static void test_down_cleans_up_in_every_state(void)
+{
+    for (int state = DXRT_STATE_READY; state <= DXRT_STATE_PERM_FAIL; state++) {
+        struct recovery_fixture fixture;
+        bool fenced = state == DXRT_STATE_FW_HANG || state == DXRT_STATE_WAITING_USER ||
+                      state == DXRT_STATE_PERM_FAIL;
+
+        init_recovery(&fixture, true);
+        fixture.dev.dev_state = state;
+        fixture.dev.recovery_epoch = 7;
+        stale_responses = fixture.mailbox.event_queue.count = 1;
+        fixture.irq.user_irqs[0].events_irq = 1;
+        for (int i = 0; i <= MAX_PCIE_CH_NUM; i++)
+            fixture.dev.response_pending[i] = 1;
+
+        dx_dma_quiesce_for_link_down(&fixture.dw);
+        assert(fixture.dev.dev_state == (fenced ? state : DXRT_STATE_RECOVERING));
+        assert(fixture.dev.recovery_epoch == 8 && scheduler_clears == 1);
+        assert(!stale_responses && !fixture.mailbox.event_queue.count);
+        assert(fixture.dev.event_wq && fixture.irq.user_irqs[0].events_wq);
+        for (int i = 0; i <= MAX_PCIE_CH_NUM; i++) {
+            assert(!fixture.dev.response_pending[i]);
+            assert(fixture.dev.response_wq[i]);
+        }
+        finish_recovery();
+    }
+}
+
+static void race_link_down_state(int *state)
+{
+    assert(*state == DXRT_STATE_READY);
+    *state = DXRT_STATE_TRANSPORT_OK;
+}
+
+static void test_down_retries_state_change(void)
+{
+    struct recovery_fixture fixture;
+
+    init_recovery(&fixture, true);
+    fixture.dev.dev_state = DXRT_STATE_READY;
+    on_cmpxchg = race_link_down_state;
+    dx_dma_quiesce_for_link_down(&fixture.dw);
+    assert(fixture.dev.dev_state == DXRT_STATE_RECOVERING && fixture.dev.recovering);
+    assert(fixture.dev.recovery_epoch == 1 && fixture.dev.event_wq);
+    assert(!on_cmpxchg);
+    finish_recovery();
+}
+
+static void detach_with_io_user(void)
+{
+    struct recovery_fixture *fixture = waiting_fixture;
+
+    dx_dev_unpublish(&fixture->dw);
+    assert(!fixture->dw.io_drained.done);
+    dx_dma_quiesce_for_link_down(&fixture->dw);
+}
+
+static void detach_from_event_wait(void)
+{
+    detach_with_io_user();
+    /* Another waiter can consume the shared IRQ flag before we run. */
     waiting_fixture->irq.user_irqs[0].events_irq = 0;
 }
 
-static void test_event_error(void)
+static void test_remove_drains_event_waiters(void)
 {
-    int (*const handlers[])(struct dxdev *, dxrt_message_t *, struct dxrt_file_ctx *) = {
-        dxrt_handle_event, dxrt_handle_event_v2,
-    };
+    const int commands[] = { DXRT_CMD_EVENT, DXRT_CMD_EVENT_V2 };
+    const int states[] = { DXRT_STATE_FW_HANG, DXRT_STATE_WAITING_USER, DXRT_STATE_PERM_FAIL };
 
-    for (size_t i = 0; i < sizeof(handlers) / sizeof(handlers[0]); i++) {
+    for (size_t i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
+        for (size_t j = 0; j < sizeof(states) / sizeof(states[0]); j++) {
+            struct recovery_fixture fixture;
+
+            init_recovery(&fixture, true);
+            fixture.dev.dev_state = states[j];
+            fixture.msg.cmd = commands[i];
+            waiting_fixture = &fixture;
+            expected_wait_queue = i ? &fixture.dev.event_wq : &fixture.irq.user_irqs[0].events_wq;
+            on_wait = detach_from_event_wait;
+            assert(dxrt_dev_message(&fixture.ctx, &fixture.msg) == -ECANCELED);
+            assert(!on_wait && fixture.dw.io_drained.done);
+            assert(fixture.dev.event_wq && fixture.irq.user_irqs[0].events_wq);
+            assert(dxrt_dev_message(&fixture.ctx, &fixture.msg) == -ECANCELED);
+            finish_recovery();
+        }
+    }
+}
+
+static void race_event_dequeue(wait_queue_head_t *wq)
+{
+    assert(wq == &waiting_fixture->dev.event_wq);
+    on_wait_return = NULL;
+    waiting_fixture->mailbox.event_queue.count = 0;
+}
+
+static void test_v2_empty_queue_race(void)
+{
+    struct recovery_fixture fixture;
+
+    init_recovery(&fixture, true);
+    fixture.msg.cmd = DXRT_CMD_EVENT_V2;
+    fixture.mailbox.event_queue.count = 1;
+    waiting_fixture = &fixture;
+    expected_wait_queue = &fixture.dev.event_wq;
+    on_wait_return = race_event_dequeue;
+    on_wait = detach_from_event_wait;
+    assert(dxrt_dev_message(&fixture.ctx, &fixture.msg) == -ECANCELED);
+    assert(fixture.dw.io_drained.done && !on_wait && !on_wait_return);
+    finish_recovery();
+}
+
+static void test_fast_link_loss(void)
+{
+    for (int owed_ack = 0; owed_ack <= 1; owed_ack++) {
         struct recovery_fixture fixture;
+        struct dw_edma replacement;
 
         init_recovery(&fixture, true);
         fixture.dev.dev_state = DXRT_STATE_READY;
-        fixture.channels[0].hw_status = 2;
-        endpoint_reset_result = -EIO;
-        waiting_fixture = &fixture;
-        on_wait = fail_event_wait;
-        assert(handlers[i](&fixture.dev, &fixture.msg, &fixture.ctx) == -EIO);
-        assert(!on_wait);
+        fixture.ctx.fast = &fixture.fast;
+        fixture.dev.fast_ack_due[0] = owed_ack;
+        fixture.queue.irq_done = fixture.queue.flag = U32_MAX;
+
+        assert(fast_lock(&fixture.ctx, &fixture.queue, 0, 0) == -ENODEV);
+        assert(fixture.dev.dev_state == DXRT_STATE_READY && !fw_timeout_events);
+        if (owed_ack) {
+            replacement = fixture.dw;
+            dx_dev_unpublish(&fixture.dw);
+            dx_dma_quiesce_for_link_down(&fixture.dw);
+            assert(fixture.dw.io_drained.done);
+            binding = &replacement;
+            probe_publish(binding);
+            assert(!dx_pcie_io_begin(0, &fixture.dw));
+        } else {
+            dx_dma_quiesce_for_link_down(&fixture.dw);
+            assert(dx_dma_full_reinit(&fixture.dw) == 0);
+        }
+        assert(fixture.dev.dev_state == DXRT_STATE_TRANSPORT_OK && readiness_probes == 1);
+        flush_delayed_work(&fixture.dev.recovery_ready_work);
+        assert(fixture.dev.dev_state == DXRT_STATE_READY && !firmware_reboots);
         finish_recovery();
     }
+}
+
+static void test_firmware_hang_survives_link_repair(void)
+{
+    struct recovery_fixture fixture;
+
+    init_recovery(&fixture, true);
+    fixture.dev.dev_state = DXRT_STATE_READY;
+    fixture.ctx.fast = &fixture.fast;
+    clock_step = NSEC_PER_SEC;
+    assert(fast_lock(&fixture.ctx, &fixture.queue, 0, 0) == -ETIMEDOUT);
+    clock_step = 1;
+    assert(fixture.dev.dev_state == DXRT_STATE_FW_HANG && fw_timeout_events == 1);
+    dx_dma_quiesce_for_link_down(&fixture.dw);
+    assert(dx_dma_full_reinit(&fixture.dw) == 0);
+    assert(fixture.dev.dev_state == DXRT_STATE_FW_HANG && !readiness_probes);
+    finish_recovery();
+}
+
+static void test_fenced_manual_recovery_refuses_handoff(void)
+{
+    const int fences[] = { DXRT_STATE_FW_HANG, DXRT_STATE_WAITING_USER, DXRT_STATE_PERM_FAIL };
+
+    for (size_t i = 0; i < sizeof(fences) / sizeof(fences[0]); i++) {
+        struct recovery_fixture fixture;
+        int expected = fences[i] == DXRT_STATE_PERM_FAIL ? fences[i] : DXRT_STATE_WAITING_USER;
+
+        init_recovery(&fixture, true);
+        fixture.dev.dev_state = fences[i];
+        fixture.dw.dev_state = DX_DEV_AER_RESET;
+        fixture.dw.link_state = DX_LINK_DOWN;
+        assert(recover(&fixture) == -EAGAIN);
+        assert(fixture.dev.dev_state == expected && !fixture.dev.recovering);
+        assert(dx_dma_full_reinit(&fixture.dw) == 0);
+        assert(fixture.dev.dev_state == expected && !readiness_probes && !firmware_reboots);
+        fixture.channels[0].hw_status = fixture.channels[1].hw_status = 3;
+        assert(recover(&fixture) == 0);
+        assert(fixture.dev.dev_state == DXRT_STATE_READY && firmware_reboots == 1);
+        finish_recovery();
+    }
+}
+
+static void test_detach_during_manual_recovery(void)
+{
+    const int states[] = { DXRT_STATE_READY, DXRT_STATE_FW_HANG, DXRT_STATE_PERM_FAIL };
+
+    for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+        struct recovery_fixture fixture;
+        int expected = states[i] == DXRT_STATE_PERM_FAIL ? states[i] : DXRT_STATE_WAITING_USER;
+
+        init_recovery(&fixture, true);
+        fixture.dev.dev_state = states[i];
+        fixture.channels[0].hw_status = fixture.channels[1].hw_status = 3;
+        waiting_fixture = &fixture;
+        on_channel_status = detach_with_io_user;
+        assert(recover(&fixture) == -ENODEV);
+        assert(fixture.dev.dev_state == expected && !fixture.dev.recovering);
+        assert(fixture.dw.io_drained.done && !firmware_reboots && !writes);
+        finish_recovery();
+    }
+}
+
+static void test_new_binding_uses_v011_probe_rules(void)
+{
+    const int states[] = { DXRT_STATE_READY, DXRT_STATE_FW_HANG, DXRT_STATE_PERM_FAIL };
+
+    for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+        struct recovery_fixture fixture;
+        struct dw_edma replacement;
+
+        init_recovery(&fixture, true);
+        fixture.dev.dev_state = states[i];
+        replacement = fixture.dw;
+        dx_dev_unpublish(&fixture.dw);
+        dx_dma_quiesce_for_link_down(&fixture.dw);
+        binding = &replacement;
+        probe_publish(binding);
+        assert(probe_events == 1 && !dx_pcie_io_begin(0, &fixture.dw));
+        if (states[i] == DXRT_STATE_PERM_FAIL) {
+            assert(fixture.dev.dev_state == DXRT_STATE_PERM_FAIL && !readiness_probes);
+        } else {
+            assert(fixture.dev.dev_state == DXRT_STATE_TRANSPORT_OK && readiness_probes == 1);
+            flush_delayed_work(&fixture.dev.recovery_ready_work);
+            assert(fixture.dev.dev_state == DXRT_STATE_READY && !firmware_reboots);
+        }
+        finish_recovery();
+    }
+}
+
+static void restore_link_before_unlock(struct mutex *lock)
+{
+    if (lock != &waiting_fixture->dev.recovery_mutex)
+        return;
+    before_unlock = NULL;
+    assert(dx_dma_full_reinit(&waiting_fixture->dw) == 0);
+    assert(up_events == 1 && !readiness_probes);
+}
+
+static void test_handoff_rechecks_link_up(void)
+{
+    struct recovery_fixture fixture;
+
+    init_recovery(&fixture, true);
+    fixture.dev.dev_state = DXRT_STATE_READY;
+    fixture.dw.dev_state = DX_DEV_AER_RESET;
+    fixture.dw.link_state = DX_LINK_DOWN;
+    waiting_fixture = &fixture;
+    before_unlock = restore_link_before_unlock;
+    assert(recover(&fixture) == -EAGAIN);
+    assert(!before_unlock && !firmware_reboots);
+    assert(fixture.dev.dev_state == DXRT_STATE_TRANSPORT_OK && readiness_probes == 1);
+    finish_recovery();
+}
+
+static void check_failure_state_at_wake(wait_queue_head_t *wq)
+{
+    assert(waiting_fixture->dev.dev_state == DXRT_STATE_WAITING_USER);
+}
+
+static void test_failed_reset_publishes_state_before_wake(void)
+{
+    struct recovery_fixture fixture;
+
+    init_recovery(&fixture, true);
+    fixture.channels[0].hw_status = 2;
+    endpoint_reset_result = -EIO;
+    waiting_fixture = &fixture;
+    on_wake = check_failure_state_at_wake;
+    assert(recover(&fixture) == -EIO);
+    assert(fixture.dev.event_wq && fixture.irq.user_irqs[0].events_wq);
+    on_wake = NULL;
+    finish_recovery();
+}
+
+static void test_reboot_timeout_wakes_legacy_event(void)
+{
+    struct recovery_fixture fixture;
+
+    init_recovery(&fixture, true);
+    on_reboot_command = NULL;
+    fixture.channels[0].hw_status = fixture.channels[1].hw_status = 3;
+    assert(recover(&fixture) == -ETIMEDOUT);
+    assert(firmware_reboots == 1 && !readiness_probes);
+    assert(fixture.dev.dev_state == DXRT_STATE_WAITING_USER && !fixture.dev.recovering);
+    assert(fixture.irq.user_irqs[0].events_wq == 1 && fixture.dev.event_wq >= 2);
+    finish_recovery();
+}
+
+static void link_glitch_during_reboot_command(void)
+{
+    link_client->dl->bt_step = U8_MAX;
+    on_sleep = finish_firmware_boot;
+}
+
+static void test_reboot_requires_readable_drop(void)
+{
+    struct recovery_fixture fixture;
+
+    init_recovery(&fixture, true);
+    fixture.channels[0].hw_status = fixture.channels[1].hw_status = 3;
+    fixture.dl.ready_flags = 0;
+    assert(recover(&fixture) == -EAGAIN && !firmware_reboots);
+
+    ready_mailbox(&fixture);
+    on_reboot_command = link_glitch_during_reboot_command;
+    assert(recover(&fixture) == -ETIMEDOUT);
+    assert(fixture.dev.dev_state == DXRT_STATE_WAITING_USER && !readiness_probes);
+
+    on_reboot_command = firmware_reboots_in_stub;
+    assert(recover(&fixture) == 0);
+    assert(fixture.dev.dev_state == DXRT_STATE_READY && readiness_probes == 1);
+    finish_recovery();
+}
+
+static void test_probe_retries_after_unreadable_link(void)
+{
+    struct recovery_fixture fixture;
+
+    init_recovery(&fixture, true);
+    ready_mailbox(&fixture);
+    fixture.dev.dev_state = DXRT_STATE_TRANSPORT_OK;
+    fixture.dev.recovering = 1;
+    fixture.dev.last_recovery_reason = DX_RECOVERY_REASON_LINK_FLAP;
+
+    fixture.dl.ready_flags = U32_MAX;
+    flush_delayed_work(&fixture.dev.recovery_ready_work);
+    assert(fixture.dev.dev_state == DXRT_STATE_TRANSPORT_OK && !fixture.dev.recovery_fail_count);
+    assert(readiness_probes == 1 && readiness_delay > 0);
+
+    ready_mailbox(&fixture);
+    ping_result = -ENODEV;
+    flush_delayed_work(&fixture.dev.recovery_ready_work);
+    assert(fixture.dev.dev_state == DXRT_STATE_TRANSPORT_OK && !fixture.dev.recovery_fail_count);
+    assert(readiness_probes == 2);
+
+    ping_result = 0;
+    flush_delayed_work(&fixture.dev.recovery_ready_work);
+    assert(fixture.dev.dev_state == DXRT_STATE_READY && !firmware_reboots);
+    finish_recovery();
 }
 
 static void test_link_events_during_manual_recovery(void)
@@ -926,8 +1455,8 @@ int main(void)
     puts("PASS 10 failed manual recovery wakes waiters and stays fenced until a successful retry");
     test_manual_recovery(false);
     puts("PASS 11 manual recovery can be retried with link monitoring off");
-    test_event_error();
-    puts("PASS 12 both event ioctls return an error on failed manual recovery");
+    test_fenced_events_sleep();
+    puts("PASS 12 event readers sleep on a fenced binding and receive real events");
     test_link_events_during_manual_recovery();
     puts("PASS 13 link events preserve the manual recovery fence");
     test_link_owned_recovery();
@@ -936,5 +1465,33 @@ int main(void)
     puts("PASS 15 one unreadable channel allows a firmware reboot and keeps held buffers");
     test_endpoint_reset_type();
     puts("PASS 16 FLR requires a firmware reboot and SBR already performs it");
+    test_down_cleans_up_in_every_state();
+    puts("PASS 17 DOWN invalidates queues and wakes all waiters in every state");
+    test_down_retries_state_change();
+    puts("PASS 18 DOWN retries if the state changes");
+    test_remove_drains_event_waiters();
+    puts("PASS 19 detach releases both event waiters and drains the binding");
+    test_v2_empty_queue_race();
+    puts("PASS 20 EVENT_V2 stays cancellable if the queue empties before dequeue");
+    test_fast_link_loss();
+    puts("PASS 21 inaccessible fast queue handshakes allow automatic link recovery");
+    test_firmware_hang_survives_link_repair();
+    puts("PASS 22 a genuine firmware timeout survives link repair");
+    test_fenced_manual_recovery_refuses_handoff();
+    puts("PASS 23 EAGAIN keeps all firmware fences until manual reboot");
+    test_detach_during_manual_recovery();
+    puts("PASS 24 detach during manual recovery leaves a fenced terminal state");
+    test_new_binding_uses_v011_probe_rules();
+    puts("PASS 25 re-probe refreshes the binding and preserves PERM_FAIL");
+    test_handoff_rechecks_link_up();
+    puts("PASS 26 handoff rechecks UP after releasing the recovery mutex");
+    test_failed_reset_publishes_state_before_wake();
+    puts("PASS 27 reset failure publishes WAITING_USER before waking readers");
+    test_reboot_timeout_wakes_legacy_event();
+    puts("PASS 28 a firmware reboot timeout wakes legacy EVENT");
+    test_reboot_requires_readable_drop();
+    puts("PASS 29 all-ones reads cannot stand in for a firmware reboot");
+    test_probe_retries_after_unreadable_link();
+    puts("PASS 30 readiness retries inaccessible BARs without a firmware fence");
     return 0;
 }
