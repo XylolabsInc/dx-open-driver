@@ -8,17 +8,21 @@ HERE=$(cd -- "$(dirname -- "$0")" && pwd)
 ACTION="install"
 WITH_TB=0
 TB_ARGS=(--no-bolt)
+REMOVE_OLD=0
+DRY_RUN=0
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") [--status | --uninstall] [--thunderbolt [--enroll UUID | --authorize UUID]]
+Usage: $(basename "$0") [--status | --uninstall | --dry-run] [--remove-old] [--thunderbolt [--enroll UUID | --authorize UUID]]
 
 Options:
   --status          Print DKMS, loaded modules, and /dev/dxrt* status (no root required)
+  --dry-run         List the driver versions found and what would happen; change nothing (no root required)
+  --remove-old      Delete the other installed driver versions (default: list and keep them)
   --thunderbolt     Also install Thunderbolt/USB4 udev rules (defaults to --no-bolt; pass --enroll/--authorize UUID for boltctl)
   --enroll UUID     With --thunderbolt, permanently enroll enclosure UUID via boltctl
   --authorize UUID  With --thunderbolt, one-time authorize enclosure UUID via boltctl
-  --uninstall       Unload dxrt_driver/dx_dma and remove dxm1-open DKMS registration (requires root)
+  --uninstall       Unload dxrt_driver/dx_dma and delete every dxm1-open version, after listing them (requires root)
   -h, --help        Show this help
 
 Environment:
@@ -31,6 +35,8 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --status) ACTION="status"; shift ;;
         --uninstall) ACTION="uninstall"; shift ;;
+        --remove-old) REMOVE_OLD=1; shift ;;
+        --dry-run) DRY_RUN=1; shift ;;
         --thunderbolt) WITH_TB=1; shift ;;
         --enroll|--authorize)
             WITH_TB=1
@@ -71,6 +77,15 @@ if [[ $ACTION == "status" ]]; then
     exit 0
 fi
 
+if [[ $ACTION != install && $((REMOVE_OLD + DRY_RUN)) -gt 0 ]]; then
+    echo "--remove-old and --dry-run belong to an install" >&2
+    exit 2
+fi
+if [[ $DRY_RUN -eq 1 ]]; then
+    if [[ $REMOVE_OLD -eq 1 ]]; then exec bash "$HERE/driver/install.sh" --dry-run --remove-old; fi
+    exec bash "$HERE/driver/install.sh" --dry-run
+fi
+
 test "$EUID" -eq 0 || { echo "Run as root (sudo $0 ...)." >&2; exit 1; }
 
 if [[ $ACTION == "uninstall" ]]; then
@@ -82,6 +97,8 @@ if [[ $ACTION == "uninstall" ]]; then
             fi
         done
     fi
+    echo "Deleting these dxm1-open versions from DKMS and /usr/src:"
+    { dkms status 2>/dev/null | grep "^dxm1-open/" || true; ls -d /usr/src/dxm1-open-* 2>/dev/null || true; } | sed "s/^/  /"
     if [[ -d /sys/module/dxrt_driver ]]; then rmmod dxrt_driver; fi
     if [[ -d /sys/module/dx_dma ]]; then rmmod dx_dma; fi
     while IFS=/ read -r pkg ver; do
@@ -94,7 +111,11 @@ if [[ $ACTION == "uninstall" ]]; then
 fi
 
 if [[ $WITH_TB -eq 1 ]]; then
-    bash "$HERE/thunderbolt-linux/setup-thunderbolt-linux.sh" "${TB_ARGS[@]}"
+    DXM1_REMOVE_OLD=$REMOVE_OLD bash "$HERE/thunderbolt-linux/setup-thunderbolt-linux.sh" "${TB_ARGS[@]}"
 else
-    bash "$HERE/driver/install.sh"
+    if [[ $REMOVE_OLD -eq 1 ]]; then
+        bash "$HERE/driver/install.sh" --remove-old
+    else
+        bash "$HERE/driver/install.sh"
+    fi
 fi

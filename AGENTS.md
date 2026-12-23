@@ -18,7 +18,7 @@ Guide for automated agents working in `dx-open-driver`.
 ```sh
 ./install.sh --status                # read-only check (safe while jobs are running)
 make build OUT=/tmp/dxm1-open-build  # compile check without reloading modules
-make test                            # install.sh --status checks with stub dkms (no root, no card)
+make test                            # install.sh --status and --dry-run checks with stub dkms (no root, no card)
 sudo ./install.sh                    # DKMS build, install, and modprobe dxrt_driver
 sudo ./install.sh --uninstall        # unload and remove DKMS registration
 ```

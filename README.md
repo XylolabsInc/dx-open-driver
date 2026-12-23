@@ -30,7 +30,7 @@ the modules are rebuilt when the kernel is upgraded. You need the card,
 Linux 6.12 or newer and headers for the running kernel.
 
 1. `sudo apt install dkms git build-essential "linux-headers-$(uname -r)" kmod psmisc pciutils` installs the build tools.
-2. Stop every program that uses the card, clone the repository (`git clone --branch v0.1.2 --depth 1 https://github.com/XylolabsInc/dx-open-driver.git`) and run `sudo ./install.sh` in it. It fetches upstream v2.7.0, applies the patches, removes any older `dxm1-open` or DEEPX `dxrt-driver-dkms` entry with its `/usr/src` tree, and loads the driver.
+2. Stop every program that uses the card, clone the repository (`git clone --branch v0.1.3 --depth 1 https://github.com/XylolabsInc/dx-open-driver.git`) and run `sudo ./install.sh` in it. It fetches upstream v2.7.0, applies the patches, builds the modules while the old driver still runs, then switches over and loads the new ones. Other driver versions are listed and their sources kept; `./install.sh --dry-run` shows the list first, and `sudo ./install.sh --remove-old` deletes them. DEEPX's `dxrt-driver-dkms` is always taken out of DKMS, because it would replace the modules at the next boot.
 3. `./install.sh --status` shows the kernel, the DKMS entry, the loaded modules and the device nodes.
 4. Add the [udev rule](#device-permissions) below if normal users will open the card, then read the firmware version with `dx_open_rt --info` from [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
 
@@ -62,6 +62,23 @@ Log in again for the new group to apply.
 ```sh
 sudo ./install.sh --uninstall
 ```
+
+This deletes every `dxm1-open` version, after listing them.
+
+To go back to an older version that `dkms status` still lists, as root:
+
+```sh
+old=3.2.2  # the version to go back to
+rmmod dxrt_driver dx_dma
+dkms uninstall dxm1-open/3.2.3 -k "$(uname -r)"
+dkms install "dxm1-open/$old" -k "$(uname -r)"
+dkms remove dxm1-open/3.2.3 --all
+modprobe dxrt_driver
+```
+
+DKMS installs the newest version it knows at every boot. If `dkms status` lists
+other versions newer than `$old`, take them out with `dkms remove` as well. Their
+sources stay in `/usr/src`.
 
 ## Recover from `EIO`
 

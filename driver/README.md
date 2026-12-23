@@ -26,7 +26,7 @@ Rationale and measurements: [docs/changes-from-upstream.md](../docs/changes-from
 | --- | --- |
 | `prepare.sh OUT` | Copies the upstream `modules/` tree into an empty `OUT` and applies every patch with `git apply --whitespace=error-all` |
 | `build.sh OUT [KERNEL_RELEASE]` | Runs `prepare.sh`, builds against `/lib/modules/KERNEL_RELEASE/build` (default: running kernel) and copies `dx_dma.ko` and `dxrt_driver.ko` into `OUT` |
-| `install.sh` | Run as root through the top-level `install.sh`. Stages the patched tree in `/usr/src/dxm1-open-3.2.3`, removes older `dxrt-driver-dkms` and `dxm1-open` DKMS entries, then runs `dkms add`, `build` and `install` and loads `dxrt_driver` |
+| `install.sh` | Run as root through the top-level `install.sh`. Lists other `dxm1-open` and `dxrt-driver-dkms` versions and keeps their sources (`--remove-old` deletes them, `--dry-run` only prints the plan). Puts the patched tree in `/usr/src/dxm1-open-3.2.3`, runs `dkms add` and `build` while the old driver still runs, then unloads it, runs `dkms install` and loads `dxrt_driver` |
 
 `prepare.sh` finds the upstream source in this order:
 

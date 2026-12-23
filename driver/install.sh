@@ -1,16 +1,107 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
-# Install dxm1-open DKMS modules, replacing any older dxrt-driver-dkms or dxm1-open registration.
+# Install dxm1-open through DKMS. Older driver trees are listed and kept; --remove-old deletes them.
+# --dry-run prints the plan and changes nothing (no root needed).
 set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 kernel=$(uname -r)
 name=dxm1-open
 version=3.2.3
-src=/usr/src/$name-$version
+usr_src=${DXM1_USR_SRC:-/usr/src}  # changed by tests/install-plan.sh only
+src=$usr_src/$name-$version
+remove_old=${DXM1_REMOVE_OLD:-0}  # set by install.sh --thunderbolt --remove-old
+dry_run=0
+for arg in "$@"; do
+    case "$arg" in
+        --remove-old) remove_old=1 ;;
+        --dry-run) dry_run=1 ;;
+        *) echo "Unknown option: $arg" >&2; exit 2 ;;
+    esac
+done
+
+command -v dkms >/dev/null || { echo "Missing dkms" >&2; exit 1; }
+
+# DKMS prints "NAME/VERSION, KERNEL, ARCH: STATE" or "NAME/VERSION: added".
+status=$(dkms status 2>/dev/null || true)
+versions() { awk -F'[,:/ ]+' -v p="$1" '$1 == p {print $2}' <<<"$status" | sort -uV; }
+trees() {  # registered versions, and /usr/src folders with a version number that DKMS does not know
+    local dir v
+    { versions "$1"
+      for dir in "$usr_src/$1"-*; do
+          v=${dir#"$usr_src/$1-"}
+          if [[ -d $dir && $v =~ ^[0-9]+(\.[0-9]+)*(-[0-9]+)?$ ]]; then echo "$v"; fi
+      done; } | sort -uV
+}
+old=$(trees "$name" | grep -vxF "$version" || true)        # one version per line
+vendor=$(trees dxrt-driver-dkms)
+registered=$(versions "$name")
+# DEEPX's package uses the same module names. With it installed, or with a note such as
+# "(Differences between built and installed modules)", our modules may not be the ones in use.
+installed=0
+if grep -q "^$name/$version, $kernel, .*: installed\$" <<<"$status" &&
+    ! grep -q "^dxrt-driver-dkms/[^,]*, $kernel, .*: installed" <<<"$status"; then
+    installed=1
+fi
+
+newest=$(printf '%s\n' "$version" "$registered" | sort -V | tail -n 1)
+if [[ $newest != "$version" && $remove_old -eq 0 ]]; then
+    echo "$name $newest is newer than $version. DKMS installs the newest version at every boot," >&2
+    echo "so $version would not stay. Take $newest out of DKMS first (dkms remove $name/$newest --all)," >&2
+    echo "or use --remove-old. Nothing was changed." >&2
+    exit 1
+fi
+
+if [[ -n $old$vendor ]]; then
+    if [[ $remove_old -eq 1 ]]; then echo "--remove-old deletes these other driver versions:"; else echo "Other driver versions found. Their sources are kept:"; fi
+    for v in $old; do echo "  $name $v ($usr_src/$name-$v)"; done
+    for v in $vendor; do echo "  dxrt-driver-dkms $v ($usr_src/dxrt-driver-dkms-$v)"; done
+    if [[ $remove_old -eq 0 ]]; then
+        if [[ -n $(versions dxrt-driver-dkms) ]]; then
+            echo "dxrt-driver-dkms is only taken out of DKMS, because it would replace these modules at the next boot."
+        fi
+        echo "Run with --remove-old to delete them."
+    fi
+fi
+if [[ $installed -eq 1 ]]; then echo "$name $version is already installed for $kernel. The driver in use is not changed."; fi
+if [[ $dry_run -eq 1 ]]; then
+    if [[ $installed -eq 0 ]]; then echo "Dry run: would install $name $version for $kernel."; fi
+    echo "Dry run: nothing was changed."
+    exit 0
+fi
 
 test "$EUID" = 0 || { echo "Run as root" >&2; exit 1; }
-for cmd in dkms modinfo depmod modprobe rmmod; do
+
+# Runs only while the new driver is installed. A failure here is a warning: the driver in use does not depend on it.
+tidy() {
+    local v failed="" vendor_failed=""
+    for v in $(versions dxrt-driver-dkms); do
+        if ! dkms remove "dxrt-driver-dkms/$v" --all; then
+            echo "WARNING: could not take dxrt-driver-dkms $v out of DKMS. It may replace these modules at the next boot." >&2
+            vendor_failed+=" $v "
+        fi
+    done
+    if [[ $remove_old -eq 0 ]]; then return; fi
+    for v in $registered; do
+        if [[ $v != "$version" ]] && ! dkms remove "$name/$v" --all; then
+            echo "WARNING: could not take $name $v out of DKMS. Its source is kept." >&2
+            failed+=" $v "
+        fi
+    done
+    for v in $old; do
+        if [[ $failed != *" $v "* ]]; then rm -rf "${usr_src:?}/$name-$v"; fi
+    done
+    for v in $vendor; do
+        if [[ $vendor_failed != *" $v "* ]]; then rm -rf "${usr_src:?}/dxrt-driver-dkms-$v"; fi
+    done
+}
+if [[ $installed -eq 1 ]]; then
+    modprobe dxrt_driver
+    tidy
+    exit 0
+fi
+
+for cmd in modinfo depmod modprobe rmmod; do
     command -v "$cmd" >/dev/null || { echo "Missing $cmd" >&2; exit 1; }
 done
 test -d "/lib/modules/$kernel/build" || { echo "Install kernel headers for $kernel" >&2; exit 1; }
@@ -24,34 +115,73 @@ if command -v fuser >/dev/null 2>&1; then
     done
 fi
 
-# Stage patched sources before removing any previous /usr/src/dxrt-driver-dkms-* tree.
+# What DKMS has installed for this kernel now: "NAME/VERSION", one per line.
+active=$(awk -F, -v k=" $kernel" '/^(dxm1-open|dxrt-driver-dkms)\// && $2 == k && /: installed/ {print $1}' <<<"$status" | sort -u)
 stage=$(mktemp -d "${TMPDIR:-/tmp}/dxm1-open-dkms.XXXXXXXX")
-trap 'rm -rf "$stage"' EXIT
+step=build
+created=0  # this run made $src
+added=0    # this run registered the version in DKMS
+finish() {
+    local rc=$? v
+    rm -rf "$stage"
+    if [[ $rc -eq 0 || $step == done ]]; then return; fi
+    if [[ $step == build ]]; then
+        if [[ $added -eq 1 ]]; then dkms remove "$name/$version" --all >/dev/null 2>&1 || true; fi
+        if [[ $created -eq 1 ]]; then rm -rf "$src"; fi
+        echo "Failed. The driver in use was not changed." >&2
+        return
+    fi
+    echo "Failed after the driver in use was unloaded. See: dkms status" >&2
+    if [[ -n $active ]]; then
+        echo "To go back, as root:" >&2
+        echo "  dkms uninstall $name/$version -k $kernel; dkms remove $name/$version --all" >&2
+        for v in $active; do echo "  dkms install $v -k $kernel" >&2; done
+        echo "  modprobe dxrt_driver" >&2
+    fi
+}
+trap finish EXIT
+
+# Build the new version while the old one still runs.
 bash "$here/prepare.sh" "$stage"
-
-if [[ -d /sys/module/dxrt_driver ]]; then
-    rmmod dxrt_driver
+if [[ -e $src ]]; then
+    if ! diff -r "$stage" "$src" >/dev/null; then
+        echo "$src exists and differs from this release. Move it away and run this again." >&2
+        exit 1
+    fi
+else
+    created=1
+    cp -R "$stage" "$src"
+    chmod 0755 "$src"
+    chown -R root:root "$src"
 fi
-if [[ -d /sys/module/dx_dma ]]; then
-    rmmod dx_dma
+if ! grep -qxF "$version" <<<"$registered"; then
+    added=1
+    dkms add -m "$name" -v "$version"
 fi
+if ! grep -q "^$name/$version, $kernel, .*: built" <<<"$status"; then dkms build -m "$name" -v "$version" -k "$kernel"; fi
 
-while IFS=/ read -r pkg ver; do
-    [[ -n $pkg && -n $ver ]] || continue
-    dkms remove -m "$pkg" -v "$ver" --all
-done < <(dkms status 2>/dev/null | awk -F'[,:/ ]+' '$1 == "dxrt-driver-dkms" || $1 == "dxm1-open" {print $1 "/" $2}' | sort -u)
-
-rm -rf /usr/src/dxrt-driver-dkms-* /usr/src/"$name"-*
-mv "$stage" "$src"
-chmod 0755 "$src"
-chown -R root:root "$src"
-
-dkms add -m "$name" -v "$version"
-dkms build -m "$name" -v "$version" -k "$kernel"
-dkms install -m "$name" -v "$version" -k "$kernel"
+for mod in dxrt_driver dx_dma; do
+    if [[ -d /sys/module/$mod ]]; then
+        rmmod "$mod"
+        step=switch
+    fi
+done
+step=switch
+# DKMS puts back modules that it archived when a second package was installed over the first, and
+# then skips an install of the same module version. So the package installed last goes first
+# ("Original modules exist"), and --force replaces what is left.
+for entry in $(grep "Original modules" <<<"$status" | cut -d, -f1 | grep -xF "$active" || true) $active; do
+    if dkms status "$entry" -k "$kernel" 2>/dev/null | grep ": installed" >/dev/null; then
+        dkms uninstall "$entry" -k "$kernel"
+    fi
+done
+dkms install -m "$name" -v "$version" -k "$kernel" --force
 depmod -a "$kernel"
 modprobe dxrt_driver
+step=done
+echo "$name $version is installed and loaded."
+tidy
 
-dkms status -m "$name" -v "$version"
-modinfo -n dx_dma dxrt_driver
+dkms status -m "$name" || true
+modinfo -n dx_dma dxrt_driver || true
 ls -l /dev/dxrt* 2>/dev/null || true

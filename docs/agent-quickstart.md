@@ -35,7 +35,7 @@ uname -sr | awk '{split($2,v,"."); print ($1 == "Linux" && (v[1] > 6 || (v[1] ==
 test -d "/lib/modules/$(uname -r)/build" && echo headers-ok || echo "no kernel headers"            # headers-ok
 for c in dkms git make gcc modprobe fuser lspci; do command -v "$c" >/dev/null || echo "missing $c"; done  # no output
 df -Pk . | awk 'NR==2 {print ($4 >= 1048576) ? "disk-ok" : "need 1 GiB"}'                          # disk-ok
-dkms status | grep -E '^(dxm1-open|dxrt-driver-dkms)'  # no output, or an older entry that install.sh replaces
+dkms status | grep -E '^(dxm1-open|dxrt-driver-dkms)'  # no output, or older versions, which install.sh keeps
 lspci -d 1ff4:                                # needs the device: one line per DX-M1 card
 ```
 
@@ -43,13 +43,13 @@ On Ubuntu, `sudo apt install dkms git build-essential "linux-headers-$(uname -r)
 installs the missing tools. We test with card firmware 2.7.6 and 2.8.1; read it after
 the install below.
 
-Clone the `v0.1.2` release and DEEPX's upstream driver at its pinned
+Clone the `v0.1.3` release and DEEPX's upstream driver at its pinned
 `v2.7.0` tag:
 
 ```sh
 git clone --depth 1 --branch v2.7.0 https://github.com/DEEPX-AI/dx_rt_npu_linux_driver.git
 export DX_SOURCE="$PWD/dx_rt_npu_linux_driver"
-git clone --branch v0.1.2 --depth 1 https://github.com/XylolabsInc/dx-open-driver.git
+git clone --branch v0.1.3 --depth 1 https://github.com/XylolabsInc/dx-open-driver.git
 cd dx-open-driver
 ```
 
