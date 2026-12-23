@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0
+# Modified 2026-12-23 by Jiyong Youn (hletrd), Xylolabs Inc.: no build options for files that are not here.
 # DeepX Synopsys PCIe driver
 
 ccflags-y += -I$(src)/include
@@ -30,17 +31,10 @@ else ifeq ($(BUILD_DEFAULT_DBG), debugfs)
 ccflags-y += -DDX_DEBUG_FS
 else ifeq ($(BUILD_DEFAULT_DBG), dump_desc)
 ccflags-y += -DDUMP_DESC_TABLE
-else ifeq ($(BUILD_DEFAULT_DBG), test)
-ccflags-y += -DDX_DEBUG_FS
-ccflags-y += -DDX_DMA_TEST
-obj-m += test/dw_edma_kunit.o
 else ifeq ($(BUILD_DEFAULT_DBG), all)
 ccflags-y += -DDX_DEBUG_ENABLE
 ccflags-y += -DDX_DEBUG_FS
 ccflags-y += -DDUMP_DESC_TABLE
-ifneq ($(CONFIG_RPI_BUILD),)
-ccflags-y += -DRPI_DEBUG_BUILD=1
-endif
 endif
 
 ifneq ($(CONFIG_RPI_BUILD),)
@@ -56,10 +50,6 @@ dx_dma-y := dw-edma-pcie.o dw-edma-core.o dw-edma-v0-core.o \
 		dx_cdev.o dx_sgdma_cdev.o dx_cdev_ctrl.o \
 		dx_cdev_events.o dx_sgdma.o dw-edma-mem.o \
 		dx_dma_sysfs.o dx_link_health.o dx_buf_registry.o
-
-ifneq ($(filter -DRPI_DEBUG_BUILD=1,$(ccflags-y)),)
-ccflags-y += -I$(src)/utils/rpi
-endif
 
 ifneq ($(CONFIG_DX_AI_ACCEL_RT),)
 dx_dma-y += dx_message.o
@@ -83,7 +73,3 @@ endif
 endif
 
 obj-$(CONFIG_DX_AI_ACCEL_PCIE_DEEPX) += dx_dma.o
-
-ifeq ($(BUILD_DEFAULT_DBG), test)
-obj-m += test/dw_edma_kunit.o
-endif
