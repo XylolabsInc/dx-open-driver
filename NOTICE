@@ -12,13 +12,16 @@ driver/LICENSE and driver/COPYING are DEEPX's licence files. Our changes
 and their dates are listed in docs/changes-from-upstream.md; docs/licensing.md
 lists the files they touch.
 
+Copyright notices in the source files: Copyright (c) 2022-2023 and
+2022-2026 DeepX, Inc. and/or its affiliates; Copyright (C) 2023 Deepx, Inc.
+
 Third-party code, as named in DEEPX's licence file:
 
 Portions of modules/pci_deepx are derived from the Linux kernel:
   - drivers/dma/dw-edma/*  Copyright (c) 2018-2019 Synopsys, Inc. and/or its
                            affiliates (Author: Gustavo Pimentel), GPL-2.0
   - drivers/dma/virt-dma.* Copyright (C) 2012 Russell King, GPL-2.0
-  - drivers/dma/dmaengine.h  Linux kernel, GPL-2.0
+  - drivers/dma/dmaengine.h  Linux kernel contributors, GPL-2.0
 Portions of modules/pci_deepx (dx_cdev.c, dx_cdev_ctrl.c, dx_cdev_events.c,
 dx_sgdma_cdev.c, include/dx_cdev_ctrl.h) are derived from the Xilinx DMA IP
 Core driver for Linux (XDMA), Copyright (c) 2016-present, Xilinx, Inc., GPL-2.0.
