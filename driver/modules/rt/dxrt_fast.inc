@@ -1164,7 +1164,7 @@ static long fast_command(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned l
 		return -ECANCELED;
 	if (cmd == DXRT_IOCTL_FAST_CAPS) {
 		struct dx_fast_caps caps = { DX_FAST_VERSION, DX_FAST_OPS, DX_FAST_PLANS,
-			DX_FAST_MAP, DX_FAST_SPIN, ctx->fast_info.num_dma_ch };
+			DX_FAST_MAP_V3, DX_FAST_SPIN, ctx->fast_info.num_dma_ch };
 
 		if (!ctx->fast_info.mem_size)
 			return -EOPNOTSUPP;

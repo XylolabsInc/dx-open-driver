@@ -9,6 +9,7 @@
 #define DX_FAST_VERSION 3U
 #define DX_FAST_OPS 32U
 #define DX_FAST_PLANS 1024U
+#define DX_FAST_MAP_V3 (1U << 20)
 #define DX_FAST_MAP (1U << 22)
 #define DX_FAST_EXT_VERSION 4U
 #define DX_FAST_ASYNC 1U

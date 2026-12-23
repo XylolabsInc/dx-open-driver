@@ -14,6 +14,10 @@ static uint fast_dma_fault;
 module_param(fast_dma_fault, uint, 0644);
 MODULE_PARM_DESC(fast_dma_fault, "Test only: abort the next polled DMA block (1) or D2H block (2)");
 
+static uint fast_sg_max_blocks = 32;
+module_param(fast_sg_max_blocks, uint, 0644);
+MODULE_PARM_DESC(fast_sg_max_blocks, "Max coalesced SG blocks for polled eDMA before dmaengine fallback");
+
 /* The RT file owns this window. File-backed VMAs retain the file reference.
  * Never rediscover a device by minor when dropping a detached window.
  */
@@ -235,6 +239,7 @@ int dx_fast_pdma_sg(struct dw_edma *dw, struct dx_fast_window *w, void *owner,
 {
 	const u64 boundary = dma_get_seg_boundary(w->dev);
 	const u32 max_seg = dma_get_max_seg_size(w->dev);
+	const u32 block_cap = min_t(u32, READ_ONCE(fast_sg_max_blocks), DX_FAST_SG_BLOCKS);
 	struct dx_fast_block *block = NULL;
 	struct sg_table table;
 	struct scatterlist *sg;
@@ -242,7 +247,7 @@ int dx_fast_pdma_sg(struct dw_edma *dw, struct dx_fast_window *w, void *owner,
 	int ret;
 
 	*x = (struct dx_fast_xfer) {};
-	if (len > DX_FAST_SG_BYTES)
+	if (!block_cap || len > DX_FAST_SG_BYTES)
 		return -EAGAIN;
 	ret = dx_buf_borrow_owned(dw->idx, va, len, write, owner, &table, &x->reg);
 	if (ret)
@@ -261,7 +266,7 @@ int dx_fast_pdma_sg(struct dw_edma *dw, struct dx_fast_window *w, void *owner,
 			block->len += bytes;
 			continue;
 		}
-		if (n == DX_FAST_SG_BLOCKS) {
+		if (n == block_cap) {
 			ret = -EAGAIN;
 			goto put;
 		}
