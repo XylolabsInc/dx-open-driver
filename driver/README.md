@@ -3,7 +3,7 @@
 
 # `dxm1-open` 3.2.3 patches and build
 
-To install the driver, follow the [repository README](../README.md#quickstart-for-agents).
+To install the driver, follow the [repository README](../README.md#quickstart-for-humans).
 This page describes what the scripts here do.
 
 ## Patch series

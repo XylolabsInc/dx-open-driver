@@ -23,16 +23,29 @@ and builds the `dx_dma` and `dxrt_driver` modules. DEEPX's `libdxrt.so` keeps
 working, and [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime)
 uses the extra execution ioctls.
 
-## Quickstart
+## Quickstart for humans
 
-This repository patches DEEPX's v2.7.0 driver and installs it with DKMS, so
-the modules are rebuilt when the kernel is upgraded. You need the card,
-Linux 6.12 or newer and headers for the running kernel.
+You need a DX-M1, Linux 6.12 or newer (check with `uname -r`) and root. Stop every program that uses the card first. On Ubuntu or Debian:
 
-1. `sudo apt install dkms git build-essential "linux-headers-$(uname -r)" kmod psmisc pciutils` installs the build tools.
-2. Stop every program that uses the card, clone the repository (`git clone --branch v0.1.3 --depth 1 https://github.com/XylolabsInc/dx-open-driver.git`) and run `sudo ./install.sh` in it. It fetches upstream v2.7.0, applies the patches, builds the modules while the old driver still runs, then switches over and loads the new ones. Other driver versions are listed and their sources kept; `./install.sh --dry-run` shows the list first, and `sudo ./install.sh --remove-old` deletes them. DEEPX's `dxrt-driver-dkms` is always taken out of DKMS, because it would replace the modules at the next boot.
-3. `./install.sh --status` shows the kernel, the DKMS entry, the loaded modules and the device nodes.
-4. Add the [udev rule](#device-permissions) below if normal users will open the card, then read the firmware version with `dx_open_rt --info` from [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
+```sh
+sudo apt install -y dkms git build-essential "linux-headers-$(uname -r)" kmod psmisc pciutils
+git clone --branch v0.1.3 --depth 1 https://github.com/XylolabsInc/dx-open-driver.git
+cd dx-open-driver
+sudo ./install.sh
+./install.sh --status
+```
+
+`install.sh` downloads DEEPX's v2.7.0 driver, applies our patches, and builds and loads the two modules. The output of `--status` should contain these lines, with your kernel version in the first, followed by the device nodes, including `/dev/dxrt0`:
+
+```text
+dxm1-open/3.2.3, 7.0.0-48-generic, x86_64: installed
+module: dx_dma loaded
+module: dxrt_driver loaded
+```
+
+DKMS rebuilds the modules after each kernel update if the headers for the new kernel are installed. On Debian, `sudo apt install linux-headers-amd64` keeps them up to date. DEEPX's own `dxrt-driver-dkms` is taken out of DKMS, because it would replace them at the next boot.
+
+The sources of other `dxm1-open` versions and of DEEPX's package are kept. To see them before you install, run `./install.sh --dry-run`. `sudo ./install.sh --remove-old` deletes them.
 
 At boot, Linux loads `dx_dma` for the card but not `dxrt_driver`. If `/dev/dxrt*`
 is missing after a reboot, run `sudo modprobe dxrt_driver`. This line, which
@@ -42,9 +55,23 @@ DEEPX's own package also installs, makes it load every time:
 echo 'softdep dx_dma post: dxrt_driver' | sudo tee /etc/modprobe.d/dx_dma.conf
 ```
 
-Enclosures: [thunderbolt-linux/README.md](thunderbolt-linux/README.md). Patches and build variables: [driver/README.md](driver/README.md).
+To use the card without root, add the [udev rule](#device-permissions). Then install [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime) and read the firmware version with `dx_open_rt --info`.
 
-[docs/agent-quickstart.md](docs/agent-quickstart.md) has a prompt for coding agents, the host checks and the common failures.
+For a Thunderbolt or USB4 enclosure, see [thunderbolt-linux/README.md](thunderbolt-linux/README.md). [driver/README.md](driver/README.md) lists the patches and build variables.
+
+## Quickstart for agents
+
+Start Claude Code, Codex or another coding agent in an empty folder and paste this:
+
+```text
+Set up https://github.com/XylolabsInc/dx-open-driver for me.
+Read README.md, AGENTS.md and docs/agent-quickstart.md there first, then follow
+docs/agent-quickstart.md. Show me the real output of the smoke test. It should end with:
+PACKAGE_VERSION="3.2.3"
+Ask me before you use sudo, install a driver or open a card.
+```
+
+[docs/agent-quickstart.md](docs/agent-quickstart.md) has the host checks, install steps with fixed versions and fixes for common errors.
 
 ## Device permissions
 
