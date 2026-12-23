@@ -1,0 +1,32 @@
+DEEPX NPU Linux Driver (dxrt_npu_linux_driver)
+
+Copyright (C) 2018- DEEPX Ltd.
+
+This program is free software; you can redistribute it and/or modify it
+under the terms of the GNU General Public License version 2 as published by
+the Free Software Foundation (SPDX-License-Identifier: GPL-2.0-only).
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+The full text of the GNU General Public License version 2 is provided in the
+file COPYING in this directory.
+
+Userspace API headers that define the ioctl interface (modules/include/dxrt_drv.h,
+modules/include/dx_message.h) are additionally covered by the
+"Linux-syscall-note" exception (SPDX: GPL-2.0-only WITH Linux-syscall-note), so
+that userspace programs which use this interface are not considered derivative
+works of the driver.
+
+Third-party code
+----------------
+Portions of modules/pci_deepx are derived from the Linux kernel:
+  - drivers/dma/dw-edma/*  Copyright (c) 2018-2019 Synopsys, Inc. and/or its
+                           affiliates (Author: Gustavo Pimentel), GPL-2.0
+  - drivers/dma/virt-dma.* Copyright (C) 2012 Russell King, GPL-2.0
+  - drivers/dma/dmaengine.h  Linux kernel, GPL-2.0
+Portions of modules/pci_deepx (dx_cdev.c, dx_cdev_ctrl.c, dx_cdev_events.c,
+dx_sgdma_cdev.c, include/dx_cdev_ctrl.h) are derived from the Xilinx DMA IP
+Core driver for Linux (XDMA), Copyright (c) 2016-present, Xilinx, Inc., GPL-2.0.
+The original copyright notices are retained in the respective source files.
