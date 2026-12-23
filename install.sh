@@ -65,7 +65,8 @@ show_status() {
             echo "module: $mod not loaded"
         fi
     done
-    ls -l /dev/dxrt* /dev/dx_dma* 2>/dev/null || echo "devices: none (/dev/dxrt* absent)"
+    ls -l /dev/dx_dma* 2>/dev/null || true
+    ls -l /dev/dxrt* 2>/dev/null || echo "devices: none (/dev/dxrt* absent)"
 }
 
 if [[ $ACTION == "status" ]]; then
