@@ -105,11 +105,11 @@ static void probe_publish(struct dw_edma *dw)
 
 
 def check_removed_kernel_calls(modules):
-    """Linux 7.3 has no strncpy, so a module that calls it does not build there."""
-    for path in sorted(modules.rglob("*.[ch]")):
+    """Linux 7.2 removed strncpy, so a module that calls it does not build there."""
+    for path in sorted([*modules.rglob("*.[ch]"), *modules.rglob("*.inc")]):
         for number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
             if re.search(r"\bstrncpy\s*\(", line):
-                raise ValueError(f"{path.relative_to(modules)}:{number}: strncpy does not exist on Linux 7.3")
+                raise ValueError(f"{path.relative_to(modules)}:{number}: strncpy does not exist since Linux 7.2")
 
 
 def main():
