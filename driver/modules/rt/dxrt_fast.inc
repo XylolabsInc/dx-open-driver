@@ -294,8 +294,12 @@ void dxrt_fast_release(struct dxrt_file_ctx *ctx, bool live)
 					break;
 				usleep_range(50, 100);
 			} while (ktime_get_ns() < end);
+			/* Those requests already retired through the slot; a late
+			 * ISR copy is stale and the next session drops it. Nothing
+			 * is left running, so there is nothing to fence. */
 			if (s->rp_pending)
-				fast_timeout(ctx);
+				pr_warn_ratelimited("dx_fast: %u slot replies closed without their ISR copy\n",
+						    s->rp_pending);
 		}
 		for (i = 0; i < DX_NORMAL_QUEUE_MAX && fast_alive(ctx); i++) {
 			struct mutex *lock;
@@ -529,12 +533,13 @@ static int fast_lock(struct dxrt_file_ctx *ctx, dxrt_queue_t __iomem *q, u32 que
 	}
 	if (d->fast_ack_due[queue]) {
 		ret = fast_poll_word(&q->irq_done, 1, false, true);
+		/* Reported once: never make every later lock wait for it again. */
+		d->fast_ack_due[queue] = false;
 		if (ret) {
 			pr_err("dx_fast: previous enqueue never acknowledged (%d)\n", ret);
 			fast_timeout(ctx);
 			return ret;
 		}
-		d->fast_ack_due[queue] = false;
 	}
 	dx_ft_stamp(dev, DX_FT_SUB_FULL);
 	dxrt_lock_queue(q);
@@ -570,8 +575,10 @@ static int fast_post(struct dxrt_file_ctx *ctx, dxrt_queue_t __iomem *q, u32 que
 	if (!(opts & FAST_OPT_SUBMIT)) {
 		if (x && x->active)
 			copy_err = dx_fast_pdma_wait(ctx->binding, x, spin_us);
-		if (!fast_alive(ctx))
-			return -EIO;
+		if (!fast_alive(ctx)) {
+			ret = -EIO;
+			goto out;
+		}
 		ret = dxrt_enqueue(q, req);
 	} else {
 		u32 rear, count, access;
@@ -594,8 +601,10 @@ static int fast_post(struct dxrt_file_ctx *ctx, dxrt_queue_t __iomem *q, u32 que
 		access = readl(&q->acces_count);
 		if (x && x->active) {
 			copy_err = dx_fast_pdma_wait(ctx->binding, x, spin_us);
-			if (!fast_alive(ctx))
-				return -EIO;
+			if (!fast_alive(ctx)) {
+				ret = -EIO;
+				goto out;
+			}
 		}
 		if (count >= s->capacity[queue]) {
 			pr_warn_ratelimited("dx_fast: queue %u full (count %u)\n", queue, count);
@@ -806,17 +815,18 @@ static int fast_accept(struct dxrt_file_ctx *ctx, u32 *ids, u32 submitted,
 {
 	u32 index;
 
-	if (!r->req_id || r->proc_id != ctx->owner_tgid || r->dma_ch != ch)
+	if (!r->req_id || r->proc_id != ctx->owner_tgid)
 		return -EPROTO;
 	for (index = 0; index < submitted; index++)
 		if (ids[index] == r->req_id)
 			break;
 	if (index == submitted)
 		return -EPROTO;
-	/* A matching error reply also retires its ID. */
+	/* Our id answered: it retires whatever else the reply says, so a bad
+	 * channel or status fails this call without fencing the device. */
 	ids[index] = 0;
 	ctx->fast->job.retired++;
-	if (r->status || r->model_type || ctx->fast->failed ||
+	if (r->dma_ch != ch || r->status || r->model_type || ctx->fast->failed ||
 	    (unlikely(READ_ONCE(dx_fast_fault)) && cmpxchg(&dx_fast_fault, 1, 0) == 1))
 		return -EPROTO;
 	index += ctx->fast->job.result_base;
@@ -1000,9 +1010,11 @@ static int fast_finish(struct dxrt_file_ctx *ctx, int ret)
 	struct dx_fast_state *s = ctx->fast;
 	struct dx_fast_job *j = &s->job;
 	const struct dx_fast_plan *p = j->plan;
-	unsigned long deadline = jiffies + msecs_to_jiffies(3000);
 
 	while (j->retired < j->submitted) {
+		/* Three seconds per expected reply, success or error drain: a
+		 * slow first reply must not eat the budget of the others. */
+		unsigned long deadline = jiffies + msecs_to_jiffies(3000);
 		u32 before = j->retired;
 		int err;
 
@@ -1023,10 +1035,8 @@ static int fast_finish(struct dxrt_file_ctx *ctx, int ret)
 			fast_timeout(ctx);
 			break;
 		}
-		if (!ret && j->submitted < p->count) {
-			deadline = jiffies + msecs_to_jiffies(3000);
+		if (!ret && j->submitted < p->count)
 			ret = fast_fill(ctx, NULL);
-		}
 	}
 	if (!ret && (!fast_alive(ctx) || s->failed))
 		ret = -EIO;
@@ -1119,7 +1129,8 @@ static int fast_chain(struct dxrt_file_ctx *ctx, unsigned long arg)
 		p = ctx->fast->plans[chain.slots[i]];
 		if (!p || p->count != 1 || p->flags != flags)
 			return -EINVAL;
-		if (i && (p->input_offset != plans[i - 1]->input_offset + plans[i - 1]->input_bytes ||
+		if (i && ((u64)p->input_offset !=
+			  (u64)plans[i - 1]->input_offset + plans[i - 1]->input_bytes ||
 			  p->input_bytes != plans[i - 1]->graph[0].output_bytes))
 			return -EINVAL;
 		plans[i] = p;

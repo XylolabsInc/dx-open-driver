@@ -2562,18 +2562,22 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
             mutex_lock(&dev->request_queue_mutex);
             dxrt_disable_queue(dev->request_queue);
             dxrt_enable_queue(dev->request_queue);
+            /* An ACK owed by a fast session ended with that queue. */
+            dev->fast_ack_due[DX_NORMAL_QUEUE0] = false;
             mutex_unlock(&dev->request_queue_mutex);
         }
         if (dev->request_queue1) {
             mutex_lock(&dev->request_queue1_mutex);
             dxrt_disable_queue(dev->request_queue1);
             dxrt_enable_queue(dev->request_queue1);
+            dev->fast_ack_due[DX_NORMAL_QUEUE1] = false;
             mutex_unlock(&dev->request_queue1_mutex);
         }
         if (dev->request_queue2) {
             mutex_lock(&dev->request_queue2_mutex);
             dxrt_disable_queue(dev->request_queue2);
             dxrt_enable_queue(dev->request_queue2);
+            dev->fast_ack_due[DX_NORMAL_QUEUE2] = false;
             mutex_unlock(&dev->request_queue2_mutex);
         }
         if (dev->request_high_queue) {
