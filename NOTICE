@@ -1,27 +1,32 @@
 dx-open-driver
 Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
-The patches under driver/patches/ and the files under driver/ are licensed
-under GNU GPL version 2 only (SPDX-License-Identifier: GPL-2.0-only). See
-LICENSE. The patches modify GPL-2.0 files in DEEPX-AI/dx_rt_npu_linux_driver
-v2.7.0 (commit 8455be625439e005d7b3a375cc79087f4b570404).
-https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.0
+The files under driver/ are licensed under GNU GPL version 2 only
+(SPDX-License-Identifier: GPL-2.0-only). See LICENSE.
 
-Copyright in the upstream files remains with DEEPX and the contributors
-identified in the source notices.
+driver/modules is a modified copy of the DEEPX NPU Linux Driver
+(dxrt_npu_linux_driver), Copyright (C) 2018- DEEPX Ltd., version v2.7.1
+(commit 815a0383a823e92592a2c0e5016d954ac59f5627):
+https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.1
+driver/LICENSE and driver/COPYING are DEEPX's licence files. Our changes
+and their dates are listed in docs/changes-from-upstream.md; docs/licensing.md
+lists the files they touch.
 
-The upstream repository's top-level LICENSE file is a DEEPX proprietary
-notice, but the kernel module sources it ships, including every file these
-patches touch, carry SPDX-License-Identifier: GPL-2.0 headers and declare
-MODULE_LICENSE("GPL v2"). The modules also use GPL-only kernel symbols and
-include code derived from the Linux kernel's dw-edma driver. These patches
-follow the per-file GPL-2.0 terms.
+Third-party code, as named in DEEPX's licence file:
+
+Portions of modules/pci_deepx are derived from the Linux kernel:
+  - drivers/dma/dw-edma/*  Copyright (c) 2018-2019 Synopsys, Inc. and/or its
+                           affiliates (Author: Gustavo Pimentel), GPL-2.0
+  - drivers/dma/virt-dma.* Copyright (C) 2012 Russell King, GPL-2.0
+  - drivers/dma/dmaengine.h  Linux kernel, GPL-2.0
+Portions of modules/pci_deepx (dx_cdev.c, dx_cdev_ctrl.c, dx_cdev_events.c,
+dx_sgdma_cdev.c, include/dx_cdev_ctrl.h) are derived from the Xilinx DMA IP
+Core driver for Linux (XDMA), Copyright (c) 2016-present, Xilinx, Inc., GPL-2.0.
+
+The ioctl headers dxrt_drv.h and dx_message.h carry
+GPL-2.0-only WITH Linux-syscall-note.
 
 The Thunderbolt/USB4 setup scripts, udev rule and README under
 thunderbolt-linux/ are licensed under the Apache License, Version 2.0
 (SPDX-License-Identifier: Apache-2.0), as their file headers state. See
 thunderbolt-linux/LICENSE.
-
-These files were split out of
-https://github.com/XylolabsInc/dx-open-runtime, which keeps the Apache-2.0
-userspace runtime.
