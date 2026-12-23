@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Derived from Linux kernel drivers/dma/dw-edma/:
  * Copyright (c) 2018-2019 Synopsys, Inc. and/or its affiliates.
@@ -509,7 +511,7 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
 
 	/* Set number of IRQS */
 	dw->dx_ver = pdata->version;
-	pci_err(pdev, "dw->dx_ver: %d\n", dw->dx_ver);
+	pci_info(pdev, "dw->dx_ver: %d\n", dw->dx_ver);
 	set_user_irq_vec_table(dw);
 	total_irqs = vsec_data.dma_irqs + get_nr_user_irqs(dw);
 
@@ -801,7 +803,7 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
 	dx_dev_publish(dw);
 	dx_link_health_start(dw);
 
-	pci_err(pdev, "[%s] Probe Done!!\n", __func__);
+	pci_info(pdev, "[%s] Probe Done!!\n", __func__);
 
 	return 0;
 

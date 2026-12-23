@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Deepx Runtime Driver — Recovery state machine
  *
@@ -940,7 +942,7 @@ static ssize_t protocol_show(struct device *d, struct device_attribute *a,
     (void)a;
     if (!dev)
         return -ENODEV;
-    proto = dxrt_queue_proto_current(dev);
+    proto = dxrt_queue_proto_current();
     return proto ? sysfs_emit(buf, "V%u\n", proto) : sysfs_emit(buf, "undecided\n");
 }
 

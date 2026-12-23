@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
  * DeepX eDMA PCIe driver
@@ -56,6 +58,15 @@ void dx_pcie_get(struct dw_edma *dw);
 void dx_pcie_put(struct dw_edma *dw);
 bool dx_pcie_detached(struct dw_edma *dw);
 bool dx_pcie_ready(struct dw_edma *dw);
+
+struct dx_fast_window;
+struct vm_area_struct;
+struct dx_fast_window *dx_fast_window_map(struct dw_edma *dw,
+                                         struct vm_area_struct *vma, void **cpu);
+void dx_fast_window_free(struct dx_fast_window *w);
+void dx_fast_responses(struct dw_edma *dw, bool enabled);
+int dx_fast_transfer(struct dw_edma *dw, struct dx_fast_window *w, void *owner,
+                     u64 ep, u64 va, size_t offset, u32 len, bool write, u32 spin_us);
 
 /* PCIe EXternal API */
 int dx_sgdma_init(int dev_id);

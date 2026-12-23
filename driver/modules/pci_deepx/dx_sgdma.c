@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
  * DeepX eDMA PCIe driver
@@ -32,6 +34,8 @@
 #include "dx_buf_registry.h"
 #if IS_ENABLED(CONFIG_DX_AI_ACCEL_RT)
 #include "dx_pcie_api.h"
+#include "dx_fast.h"
+#include <linux/mm.h>
 #endif
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(KVM_KERNEL_MAJ, KVM_KERNEL_MIN, KVM_KERNEL_PAT))
@@ -472,6 +476,8 @@ static struct device *dx_sgdma_dma_device(struct dw_edma *dw, bool write)
 	return NULL;
 }
 
+#include "dx_fast_dma.inc"
+
 /**
  * dx_sgdma_register_buffer - pin and DMA-map a user buffer once, for reuse
  * @dev_id: Device id
@@ -840,7 +846,7 @@ int dx_sgdma_init(int dev_id)
 	if (dw->ref_count == 0) {
 		for (i=0; i<dw->wr_ch_cnt; i++) {
 			was_empty = !dw->wr_dma_chan[i];
-			ret = dw_edma_dma_allocation(dw->rd_dma_id, i, &dw->wr_dma_chan[i]);
+			ret = dw_edma_dma_allocation(&dw->chan[i].vc.chan, &dw->wr_dma_chan[i]);
 			if (ret || !dw->wr_dma_chan[i]) {
 				pr_err("[%s] dev %d: wr_dma_chan[%d] alloc FAILED (ret=%d)\n",
 					__func__, dev_id, i, ret);
@@ -851,7 +857,7 @@ int dx_sgdma_init(int dev_id)
 		}
 		for (i=0; i<dw->rd_ch_cnt && i<DX_H2C_DATA_CH_CNT; i++) {
 			was_empty = !dw->rd_dma_chan[i];
-			ret = dw_edma_dma_allocation(dw->wr_dma_id, i, &dw->rd_dma_chan[i]);
+			ret = dw_edma_dma_allocation(&dw->chan[dw->wr_ch_cnt + i].vc.chan, &dw->rd_dma_chan[i]);
 			if (ret || !dw->rd_dma_chan[i]) {
 				pr_err("[%s] dev %d: rd_dma_chan[%d] alloc FAILED (ret=%d)\n",
 					__func__, dev_id, i, ret);

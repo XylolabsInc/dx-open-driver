@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
  * DeepX eDMA PCIe driver
@@ -200,6 +202,12 @@ int dx_pcie_is_response_queue_empty(u32 dev_id, int dma_ch)
 }
 EXPORT_SYMBOL_GPL(dx_pcie_is_response_queue_empty);
 
+void dx_fast_responses(struct dw_edma *dw, bool enabled)
+{
+	WRITE_ONCE(dw->short_response, enabled);
+}
+EXPORT_SYMBOL_GPL(dx_fast_responses);
+
 void dx_pcie_enqueue_response(u32 dev_id, int dma_ch)
 {
 	unsigned long flags;
@@ -230,7 +238,20 @@ void dx_pcie_enqueue_response(u32 dev_id, int dma_ch)
 		list_del_init(&entry->list);
 	}
 
-	dx_memcpy_fromio32(&entry->response, dx_msg->response[dma_ch], sizeof(dx_pcie_response_t));
+	if (READ_ONCE(dw->short_response)) {
+		/* v3 owns its DMA addresses. Skip six echoed address/length
+		 * words while retaining status, identity and bandwidth data. */
+		const void __iomem *src = dx_msg->response[dma_ch];
+		size_t bw = offsetof(dx_pcie_response_t, ddr_rd_bw);
+
+		memset(&entry->response, 0, sizeof(entry->response));
+		dx_memcpy_fromio32(&entry->response, src, offsetof(dx_pcie_response_t, data));
+		dx_memcpy_fromio32(&entry->response.ddr_rd_bw, src + bw,
+				   sizeof(entry->response) - bw);
+	} else {
+		dx_memcpy_fromio32(&entry->response, dx_msg->response[dma_ch],
+				   sizeof(entry->response));
+	}
 	proc_id = entry->response.proc_id;
 	list_add_tail(&entry->list, &dx_msg->responses[dma_ch].list);
 	dbg_msg("%s: dev_id %d, ch %d, req_id %d, proc_id %d, pool %d",

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Derived from Linux kernel drivers/dma/dw-edma/:
  * Copyright (c) 2018-2019 Synopsys, Inc. and/or its affiliates.
@@ -424,10 +426,9 @@ struct dw_edma {
 	struct dx_dma_pci_dev	*xpdev;
 	u8						idx;
 
-	struct dma_device		wr_edma;
+	struct dma_device		engine;
 	u16						wr_ch_cnt;
 
-	struct dma_device		rd_edma;
 	u16						rd_ch_cnt;
 
 	struct dx_edma_region	rg_region;	/* Registers */
@@ -454,6 +455,7 @@ struct dw_edma {
 	struct completion io_drained;
 	bool published;
 	bool shutting_down;
+	bool short_response;
 	bool resume_handshake;
 	bool restore_d3cold;
 	struct pci_saved_state *probe_state;

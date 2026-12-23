@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Derived from the Xilinx DMA IP Core driver for Linux (XDMA):
  * Copyright (c) 2016-present, Xilinx, Inc. All rights reserved.

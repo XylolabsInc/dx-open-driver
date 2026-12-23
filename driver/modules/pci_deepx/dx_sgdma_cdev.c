@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Derived from the Xilinx DMA IP Core driver for Linux (XDMA):
  * Copyright (c) 2016-present, Xilinx, Inc. All rights reserved.
@@ -103,7 +105,7 @@ int dx_sgdma_cdev_open(struct inode *inode, struct file *filp) {
 			ret = -ENODEV;
 			goto err_open;
 		}
-		ret = dw_edma_dma_allocation(dw->rd_dma_id, xcdev->npu_id,
+		ret = dw_edma_dma_allocation(&dw->chan[xcdev->npu_id].vc.chan,
 					     &dw->wr_dma_chan[xcdev->npu_id]);
 	} else {
 		h2c_max = min_t(u16, dw->rd_ch_cnt, DX_H2C_DATA_CH_CNT);
@@ -113,7 +115,7 @@ int dx_sgdma_cdev_open(struct inode *inode, struct file *filp) {
 			ret = -ENODEV;
 			goto err_open;
 		}
-		ret = dw_edma_dma_allocation(dw->wr_dma_id, xcdev->npu_id,
+		ret = dw_edma_dma_allocation(&dw->chan[dw->wr_ch_cnt + xcdev->npu_id].vc.chan,
 					     &dw->rd_dma_chan[xcdev->npu_id]);
 	}
 	if (ret)

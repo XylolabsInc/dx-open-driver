@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Derived from Linux kernel drivers/dma/dw-edma/:
  * Copyright (c) 2018-2019 Synopsys, Inc. and/or its affiliates.

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Deepx Runtime Driver
  *
@@ -87,7 +89,7 @@ void dxrt_clear_all_pending(struct dxdev *dev)
 
     for (i = 0; i <= MAX_PCIE_CH_NUM; i++) {
         atomic_set(&dev->response_pending[i], 0);
-        wake_up_interruptible(&dev->response_wq[i]);
+        wake_up(&dev->response_wq[i]);
     }
 }
 
@@ -104,7 +106,10 @@ static void dxrt_response_notify(u32 dev_id, int dma_ch, uint32_t proc_id,
     (void)proc_id;
 
     atomic_inc(&dev->response_pending[dma_ch]);
-    wake_up_interruptible(&dev->response_wq[dma_ch]);
+    wake_up(&dev->response_wq[dma_ch]);
+    /* A fast session waits on queue zero for any of the three replies. */
+    if (dma_ch && atomic_read(&dev->open_files) == -1)
+        wake_up(&dev->response_wq[0]);
 }
 
 /* Callback invoked by PCIe module when an event is enqueued */
@@ -467,6 +472,19 @@ static int dxrt_msg_general(struct dxdev *dev, dxrt_message_t *msg, struct dxrt_
             {
                 u32 dev_msg_size = dx_msg_read32(dev, size);
                 if (dev_msg_size>0 && dev_msg_size<sizeof(dxrt_device_message_t) && ret==0) {
+                    /* Snapshot the actual device reply under the mailbox lock.
+                     * The execution window never trusts a user copy of IDENTIFY. */
+                    if (ctx && msg->cmd == DXRT_CMD_IDENTIFY_DEVICE &&
+                        !msg->sub_cmd && dev_msg_size >= sizeof(dxrt_device_info_t)) {
+                        dxrt_device_info_t info;
+
+                        dx_memcpy_fromio32(&info, DXRT_MSG_DATA_ADDR(dev), sizeof(info));
+                        if (info.type == DX_ACC && (info.variant == 200 || info.variant == 202) &&
+                            info.mem_size && info.mem_size <= (1ULL << 32) &&
+                            info.mem_addr <= U64_MAX - info.mem_size &&
+                            info.num_dma_ch && info.num_dma_ch <= DX_PCIE_RESP_NUM)
+                            ctx->fast_info = info;
+                    }
                     ret = dxrt_copy_to_user_io(num, (void __user*)(msg->data), DXRT_MSG_DATA_ADDR(dev), dev_msg_size);
                 }
             }
@@ -825,77 +843,47 @@ enum {
     DXRT_QUEUE_PROTO_V2 = 2,    /* front/rear doorbell */
 };
 
-static uint dxrt_queue_proto_param;
+static uint dxrt_queue_proto_param = DXRT_QUEUE_PROTO_V1;
 module_param_named(queue_proto, dxrt_queue_proto_param, uint, 0444);
 MODULE_PARM_DESC(queue_proto,
-    "Inference queue protocol: 0=auto (FW capability), 1=force V1, 2=force V2");
+    "Inference queue protocol: 1=V1 (default), 2=V2, 0=auto for this module load");
 
-/* Latch = (recovery_epoch << 2) | proto, so every recovery forces a re-probe. */
-static u32 dxrt_queue_proto(struct dxdev *dev)
+/*
+ * Auto selects once for the module. A rebinding can assign the same card a
+ * different minor, so a per-minor latch would let that card switch protocols.
+ */
+static u32 dxrt_queue_proto_latch;
+
+u32 dxrt_queue_proto_current(void)
 {
     u32 param = READ_ONCE(dxrt_queue_proto_param);
-    u32 latch = READ_ONCE(dev->queue_proto_latch);
-    u32 epoch, flags, proto;
 
     if (param == DXRT_QUEUE_PROTO_V1 || param == DXRT_QUEUE_PROTO_V2)
         return param;
-
-    epoch = (u32)atomic_read(&dev->recovery_epoch);
-    smp_rmb();
-
-    /* FW can also reboot into another image without a recovery cycle. */
-    if (latch && dev->dl && (latch >> 2) == (epoch & (U32_MAX >> 2))) {
-        flags = dx_read32(dev->dl, dx_download_msg, ready_flags);
-        /*
-         * Link down or FW resetting: keep the latch, the request fails either way.
-         * A warm downgrade to legacy FW (<2.7.0) without an epoch bump is not
-         * supported: the mailbox is unusable then too (dlmsg_contract_seen).
-         */
-        if (flags == U32_MAX || !(flags & DX_DLMSG_READY_RTOS_BOOTED))
-            return latch & 3;
-        if (!!(flags & DX_DLMSG_READY_QUEUE_V2) ==
-            ((latch & 3) == DXRT_QUEUE_PROTO_V2))
-            return latch & 3;
-    }
-
-    /*
-     * Legacy FW (no readiness block) or FW not up yet: V1, do not latch.
-     * MAILBOX_READY is not required: FW drops it alone during FW update and
-     * PERST while it keeps draining the queues.
-     */
-    if (!dx_dlmsg_rtos_up(dev->dl))
-        return DXRT_QUEUE_PROTO_V1;
-
-    flags = dx_read32(dev->dl, dx_download_msg, ready_flags);
-    if (flags == U32_MAX || !(flags & DX_DLMSG_READY_RTOS_BOOTED))
-        return DXRT_QUEUE_PROTO_V1;
-    proto = (flags & DX_DLMSG_READY_QUEUE_V2) ?
-        DXRT_QUEUE_PROTO_V2 : DXRT_QUEUE_PROTO_V1;
-
-    /* Readiness seen across a recovery kick may belong to the old image. */
-    smp_rmb();
-    if (atomic_read(&dev->recovering) ||
-        (u32)atomic_read(&dev->recovery_epoch) != epoch)
-        return proto;
-
-    if (proto != (latch & 3))
-        pr_info(MODULE_NAME "%d: inference queue protocol V%u\n", dev->id, proto);
-    WRITE_ONCE(dev->queue_proto_latch, (epoch << 2) | proto);
-    return proto;
+    return READ_ONCE(dxrt_queue_proto_latch);
 }
 
-/* Read-only view for sysfs: a latch from before the last recovery is not decided yet. */
-u32 dxrt_queue_proto_current(struct dxdev *dev)
+static bool dxrt_fw_offers_queue_v2(struct dxdev *dev)
 {
-    u32 param = READ_ONCE(dxrt_queue_proto_param);
-    u32 latch = READ_ONCE(dev->queue_proto_latch);
-    u32 epoch = (u32)atomic_read(&dev->recovery_epoch);
+    u32 flags;
 
-    if (param == DXRT_QUEUE_PROTO_V1 || param == DXRT_QUEUE_PROTO_V2)
-        return param;
-    if (!latch || (latch >> 2) != (epoch & (U32_MAX >> 2)))
-        return 0;
-    return latch & 3;
+    if (!dx_dlmsg_rtos_up(dev->dl))
+        return false;
+    flags = dx_dlmsg_ready_flags(dev->dl);
+    return flags != U32_MAX && (flags & DX_DLMSG_READY_RTOS_BOOTED) &&
+           (flags & DX_DLMSG_READY_QUEUE_V2);
+}
+
+static u32 dxrt_queue_proto(struct dxdev *dev)
+{
+    u32 proto = dxrt_queue_proto_current();
+    u32 previous;
+
+    if (proto)
+        return proto;
+    proto = dxrt_fw_offers_queue_v2(dev) ? DXRT_QUEUE_PROTO_V2 : DXRT_QUEUE_PROTO_V1;
+    previous = cmpxchg(&dxrt_queue_proto_latch, 0, proto);
+    return previous ? previous : proto;
 }
 
 static int dxrt_npu_run_requset_acc(struct dxdev* dev, dxrt_request_acc_t *req,
@@ -905,15 +893,21 @@ static int dxrt_npu_run_requset_acc(struct dxdev* dev, dxrt_request_acc_t *req,
     int ret = 0, num = dev->id;
     u32 proto;
 
+    if (!queue)
+        return -ENODEV;
     /* Reject requests while recovery is in progress */
     if (atomic_read(&dev->recovering))
         return -EBUSY;
 
-    proto = dxrt_queue_proto(dev);
-
     mutex_lock(lock);
+    proto = dxrt_queue_proto(dev);
     if (proto == DXRT_QUEUE_PROTO_V2) {
-        /* Full or paused queue -> -EBUSY (host retries). */
+        /* A firmware downgrade or another card may lack V2 in auto mode. */
+        if (READ_ONCE(dxrt_queue_proto_param) != DXRT_QUEUE_PROTO_V2 &&
+            !dxrt_fw_offers_queue_v2(dev)) {
+            ret = -EOPNOTSUPP;
+            goto unlock_queue;
+        }
         ret = dxrt_enqueue_v2(queue, req);
         if (ret == 0)
             (void)dx_pcie_notify_req_to_device(num, q_num, 0);
@@ -937,9 +931,12 @@ static int dxrt_npu_run_requset_acc(struct dxdev* dev, dxrt_request_acc_t *req,
             }
         }
     }
+unlock_queue:
     mutex_unlock(lock);
     return ret;
 }
+
+#include "dxrt_fast.inc"
 
 static int dxrt_write_req_to_dev_acc(struct dxdev* dev, dxrt_request_acc_t *req,
                                      dxrt_queue_t __iomem *queue,

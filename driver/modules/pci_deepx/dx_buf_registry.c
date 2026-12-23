@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
  * DeepX eDMA PCIe driver
@@ -400,6 +402,27 @@ void dx_buf_registry_del_device(int dev_id)
 {
 	if (dev_id >= 0)
 		dx_reg_purge(NULL, dev_id);
+}
+
+/* The address is a registration key, never dereferenced. DMA stays on
+ * the original pinned pages until the owner unregisters or closes.
+ */
+int dx_buf_borrow_owned(int id, u64 va, size_t len, bool write, void *owner,
+                        struct sg_table *table, struct dx_reg_buf **out)
+{
+	struct dx_reg_buf *reg;
+	int ret = -ENOENT;
+
+	spin_lock(&dx_reg_lock);
+	reg = dx_reg_find(current->mm, id, va, write);
+	if (reg && reg->owner == owner && reg->len == len) {
+		atomic_inc(&reg->inflight);
+		*table = reg->sgt;
+		*out = reg;
+		ret = 0;
+	}
+	spin_unlock(&dx_reg_lock);
+	return ret;
 }
 
 int dx_buf_registry_acquire(int dev_id, const void __user *va, size_t len,

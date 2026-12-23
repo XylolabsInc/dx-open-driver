@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Derived from Linux kernel drivers/dma/dw-edma/:
  * Copyright (c) 2018-2019 Synopsys, Inc. and/or its affiliates.
@@ -2836,11 +2838,13 @@ static irqreturn_t dw_edma_interrupt(int irq, void *data, bool write)
 #ifdef DMA_PERF_MEASURE
 	if (val && g_perf_enabled) {
 		for_each_set_bit(pos, &val, total) {
-			info = dw_irq->data[pos][!write];
+			info = READ_ONCE(dw_irq->data[pos][!write]);
 			if (info) {
-				dbg_irq("(pointer : %p, pos:%ld, write:%d, size :%lu)\n", info, pos, info->cb->write, info->cb->len);
-				dx_pcie_end_profile(PCIE_DMA_XFER_T, info->cb->len, info->dev_n, pos, info->cb->write);
-				dx_pcie_start_profile(PCIE_ISR_EXEC_T, info->cb->len, info->dev_n, pos, info->cb->write);
+				/* A late IRQ may outlive the stack-owned transfer. */
+				size_t len = READ_ONCE(info->profile_len);
+
+				dx_pcie_end_profile(PCIE_DMA_XFER_T, len, info->dev_n, pos, !write);
+				dx_pcie_start_profile(PCIE_ISR_EXEC_T, len, info->dev_n, pos, !write);
 			} else {
 				dbg_irq("Null pointer error!(pointer : %p, pos:%ld, write:%d)\n", info, pos, write);
 			}
@@ -3017,16 +3021,22 @@ static int dw_edma_channel_setup(struct dw_edma_chip *chip, bool write,
 	if (write) {
 		i = 0;
 		cnt = dw->wr_ch_cnt;
-		dma = &dw->wr_edma;
+		dma = &dw->engine;
 		alloc = wr_alloc;
 	} else {
 		i = dw->wr_ch_cnt;
 		cnt = dw->rd_ch_cnt;
-		dma = &dw->rd_edma;
+		dma = &dw->engine;
 		alloc = rd_alloc;
 	}
 
-	INIT_LIST_HEAD(&dma->channels);
+	/* One PCI function owns one DMAengine instance. Initialize both
+	 * channel groups before registration, with distinct channel objects.
+	 */
+	if (write)
+		INIT_LIST_HEAD(&dma->channels);
+	if (!cnt || (!alloc && dw->nr_irqs != 1))
+		return -ENODEV;
 	for (j = 0; (alloc || dw->nr_irqs == 1) && j < cnt; j++, i++) {
 		chan = &dw->chan[i];
 
@@ -3114,17 +3124,20 @@ static int dw_edma_channel_setup(struct dw_edma_chip *chip, bool write,
 		dw_edma_v0_core_device_config(chan);
 	}
 
+	if (write)
+		return 0;
+
 	/* Set DMA channel capabilities */
 	dma_cap_zero(dma->cap_mask);
 	dma_cap_set(DMA_SLAVE, dma->cap_mask);
 	dma_cap_set(DMA_CYCLIC, dma->cap_mask);
 	dma_cap_set(DMA_PRIVATE, dma->cap_mask);
 	dma_cap_set(DMA_INTERLEAVE, dma->cap_mask);
-	dma->directions = BIT(write ? DMA_DEV_TO_MEM : DMA_MEM_TO_DEV);
+	dma->directions = BIT(DMA_DEV_TO_MEM) | BIT(DMA_MEM_TO_DEV);
 	dma->src_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_4_BYTES);
 	dma->dst_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_4_BYTES);
 	dma->residue_granularity = DMA_RESIDUE_GRANULARITY_DESCRIPTOR;
-	dma->chancnt = cnt;
+	dma->chancnt = dw->wr_ch_cnt + dw->rd_ch_cnt;
 
 	/* Set DMA channel callbacks */
 	dma->dev = chip->dev;
@@ -3145,21 +3158,11 @@ static int dw_edma_channel_setup(struct dw_edma_chip *chip, bool write,
 	/* Register DMA device */
 	err = dma_async_device_register(dma);
 
-	/*
-	 * vchan_init() set every chan->vc.chan.device to `dma`, so the
-	 * registered device id is simply dma->dev_id.  Use it directly instead
-	 * of dereferencing the loop variable `chan`, which the compiler cannot
-	 * prove is initialized when the channel loop runs zero times.
-	 */
-	dbg_init("%s Channel ID ::: %d\n",
-		write ? "DMA_READ" : "DMA_WRITE",
-		dma->dev_id);
-	if (write) {
+	if (!err) {
 		dw->rd_dma_id = dma->dev_id;
-		memset(dw->rd_dma_chan, 0x00, sizeof(dw->rd_dma_chan));
-	} else {
 		dw->wr_dma_id = dma->dev_id;
-		memset(dw->wr_dma_chan, 0x00, sizeof(dw->wr_dma_chan));
+		memset(dw->rd_dma_chan, 0, sizeof(dw->rd_dma_chan));
+		memset(dw->wr_dma_chan, 0, sizeof(dw->wr_dma_chan));
 	}
 
 	return err;
@@ -3325,8 +3328,6 @@ int dx_dma_probe(struct dw_edma_chip *chip)
 	struct dw_edma *dw;
 	u32 wr_alloc = 0;
 	u32 rd_alloc = 0;
-	bool wr_registered = false;
-	bool rd_registered = false;
 	int i, err;
 
 	if (!chip) {
@@ -3440,13 +3441,11 @@ int dx_dma_probe(struct dw_edma_chip *chip)
 	err = dw_edma_channel_setup(chip, true, wr_alloc, rd_alloc);
 	if (err)
 		goto err_irq_free;
-	wr_registered = true;
 
 	/* Setup read channels */
 	err = dw_edma_channel_setup(chip, false, wr_alloc, rd_alloc);
 	if (err)
 		goto err_irq_free;
-	rd_registered = true;
 
 	/* Power management */
 	if (!pm_runtime_enabled(dev)) {
@@ -3472,11 +3471,6 @@ int dx_dma_probe(struct dw_edma_chip *chip)
 	return 0;
 
 err_irq_free:
-	if (rd_registered)
-		dw_edma_unregister_dma_device(&dw->rd_edma);
-	if (wr_registered)
-		dw_edma_unregister_dma_device(&dw->wr_edma);
-
 	/* Free burst_batch and shadow_burst_batch allocated during channel_setup */
 	for (i = 0; i < dw->wr_ch_cnt + dw->rd_ch_cnt; i++) {
 		kvfree(dw->chan[i].burst_batch);
@@ -3533,14 +3527,7 @@ int dx_dma_remove(struct dw_edma_chip *chip, bool mmio_safe)
 	 * pattern as recovery: the first pass may only set EDMA_REQ_STOP for a BUSY
 	 * channel, while the second pass performs the forced drain/reset path.
 	 */
-	list_for_each_entry_safe(chan, _chan, &dw->wr_edma.channels,
-				 vc.chan.device_node) {
-		dw_edma_device_terminate_all(&chan->vc.chan);
-		dw_edma_device_terminate_all(&chan->vc.chan);
-		tasklet_kill(&chan->vc.task);
-	}
-
-	list_for_each_entry_safe(chan, _chan, &dw->rd_edma.channels,
+	list_for_each_entry_safe(chan, _chan, &dw->engine.channels,
 				 vc.chan.device_node) {
 		dw_edma_device_terminate_all(&chan->vc.chan);
 		dw_edma_device_terminate_all(&chan->vc.chan);
@@ -3558,11 +3545,7 @@ int dx_dma_remove(struct dw_edma_chip *chip, bool mmio_safe)
 	dw->nr_irqs = 0;
 
 	/* Drain any tasklet/work that raced with IRQ teardown. */
-	list_for_each_entry_safe(chan, _chan, &dw->wr_edma.channels,
-				 vc.chan.device_node)
-		tasklet_kill(&chan->vc.task);
-
-	list_for_each_entry_safe(chan, _chan, &dw->rd_edma.channels,
+	list_for_each_entry_safe(chan, _chan, &dw->engine.channels,
 				 vc.chan.device_node)
 		tasklet_kill(&chan->vc.task);
 
@@ -3570,8 +3553,7 @@ int dx_dma_remove(struct dw_edma_chip *chip, bool mmio_safe)
 		flush_workqueue(dw->shadow_wq);
 
 	/* Unregister DMA devices before freeing channel buffers/workqueues. */
-	dw_edma_unregister_dma_device(&dw->wr_edma);
-	dw_edma_unregister_dma_device(&dw->rd_edma);
+	dw_edma_unregister_dma_device(&dw->engine);
 
 	if (dw->shadow_wq)
 		flush_workqueue(dw->shadow_wq);

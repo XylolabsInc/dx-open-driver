@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Deepx Runtime Driver
  *
@@ -139,24 +141,18 @@ int dxrt_enqueue(dxrt_queue_t __iomem *q, void *elem)
 {
     int ret = 0;
     u32 rear, count, acces_count;
-    u32 elem_size;
+    u32 elem_size, capacity;
 
     pr_debug( "%s: %d\n", __func__, ((dxrt_request_acc_t*)elem)->req_id);
     if (readl(&q->enable) == 0) return -EINVAL;
 
-    /*
-     * The silent-link-down race (MMIO returns 0xFFFFFFFF) that an
-     * earlier defensive snapshot tried to catch here is already
-     * closed by the recovery FSM: callers gate on
-     * atomic_read(&dev->recovering) before reaching this hot path
-     * (see dxrt_npu_run_requset_acc), and the link-health worker
-     * flips that flag well before any 0xFFFFFFFF read can corrupt
-     * dx_memcpy_toio32's length argument.  Keeping this fast path
-     * minimal — each extra readl on x86 is ~0.5-1us of round-trip.
-     */
+    /* Check the device-provided geometry before doing MMIO arithmetic. */
     elem_size = readl(&q->elem_size);
-
+    capacity = readl(&q->max_count);
     rear = readl(&q->rear);
+    if (elem_size != sizeof(dxrt_request_acc_t) || !capacity ||
+        capacity > sizeof(q->buffer) / sizeof(dxrt_request_acc_t) || rear >= capacity)
+        return -EIO;
     dx_memcpy_toio32(
         (u8 __iomem *)q + buffer_offset + (rear * elem_size),
         elem,
@@ -165,7 +161,7 @@ int dxrt_enqueue(dxrt_queue_t __iomem *q, void *elem)
 
     wmb();
 
-    rear = (rear + 1) % readl(&q->max_count);
+    rear = (rear + 1) % capacity;
     writel(rear, &q->rear);
 
     acces_count = readl(&q->acces_count);

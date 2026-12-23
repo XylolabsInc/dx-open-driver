@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
  * DeepX eDMA PCIe driver
@@ -40,6 +42,8 @@ struct dx_reg_buf;
 
 
 struct dx_dma_io_cb {
+	bool fast;
+	u32 spin_us;
 	char __user *buf;
 	size_t len;
 	void *private;

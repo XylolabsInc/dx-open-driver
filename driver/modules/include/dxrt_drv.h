@@ -1,4 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Deepx Runtime Driver
  *
@@ -517,6 +519,7 @@ typedef struct dxrt_response_list
 } dxrt_response_list_t;
 
 struct dxdev {
+    atomic_t open_files; /* -1 while the coherent window has exclusive use */
     int id;
     struct cdev cdev;
     struct platform_device *pdev;
@@ -574,7 +577,6 @@ struct dxdev {
     dxrt_notify_throt_t notify;
     atomic_t recovering;            /* Recovery in progress flag */
     atomic_t recovery_epoch;        /* Monotonic counter: increments each recovery */
-    u32 queue_proto_latch;          /* see dxrt_queue_proto(); 0 = unlatched */
     struct mutex recovery_mutex;    /* Serializes concurrent recovery requests */
     spinlock_t error_lock;
 
@@ -608,6 +610,9 @@ struct dxrt_driver {
 };
 
 struct dxrt_file_ctx {
+    struct rw_semaphore fast_gate;
+    struct dx_fast_state *fast;
+    dxrt_device_info_t fast_info;
     struct dw_edma *binding;
     struct dxdev *dx;
     atomic_t terminating;
@@ -622,6 +627,9 @@ int dxrt_is_request_list_empty(dxrt_request_list_t *requests, spinlock_t *lock);
 int message_handler_general(struct dxdev *dx, dxrt_message_t *msg, struct dxrt_file_ctx *ctx);
 void dxrt_device_init(struct dxdev* dev);
 void dxrt_device_init_early(struct dxdev *dev);
+void dxrt_fast_release(struct dxrt_file_ctx *ctx);
+int dxrt_fast_mmap(struct dxrt_file_ctx *ctx, struct vm_area_struct *vma);
+long dxrt_fast_ioctl(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned long arg);
 void dxrt_bind_pcie_resources(struct dxdev *dev, bool clear_queues);
 void dxrt_clear_all_pending(struct dxdev *dev);
 
@@ -667,7 +675,7 @@ int dxrt_enqueue(dxrt_queue_t __iomem *q, void *elem);
 int dxrt_lock_check(dxrt_queue_t __iomem *q);
 int dxrt_enqueue_v2(dxrt_queue_t __iomem *q, void *elem);
 /* Inference queue protocol requests use now: 1 = V1, 2 = V2, 0 = not decided yet. */
-u32 dxrt_queue_proto_current(struct dxdev *dev);
+u32 dxrt_queue_proto_current(void);
 /* Scheduler */
 int add_queue_from_sched_op(struct dxdev* dev, npu_bound_op bound);
 int get_queue_from_sched_op(struct dxdev* dev, npu_bound_op bound, uint32_t *q);

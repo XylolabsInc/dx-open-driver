@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Deepx Runtime Driver
  *
@@ -30,6 +32,7 @@
 #endif
 
 #include "dxrt_drv.h"
+#include "dx_fast.h"
 #include "dx_poll_compat.h"	//DEEPX MODIFIED: 4.4 __poll_t/EPOLL* compat
 #if DEVICE_TYPE==0
 #include "dx_pcie_api.h"
@@ -59,6 +62,7 @@ static int dxrt_dev_open(struct inode *i, struct file *f)
     ctx->dx = dx;
     atomic_set(&ctx->terminating, 0);
     ctx->owner_tgid = current->tgid;
+    init_rwsem(&ctx->fast_gate);
 
     if (dx->type == DX_ACC) {
         struct dw_edma *dw __free(dx_pcie_io) = dx_pcie_io_begin(num, NULL);
@@ -67,8 +71,13 @@ static int dxrt_dev_open(struct inode *i, struct file *f)
             kfree(ctx);
             return -ENODEV;
         }
+        if (!atomic_add_unless(&dx->open_files, 1, -1)) {
+            kfree(ctx);
+            return -EBUSY;
+        }
         ret = dx_sgdma_init(num);
         if (ret) {
+            atomic_dec(&dx->open_files);
             pr_warn_ratelimited(MODULE_NAME "%d: %s: SGDMA init failed (%d)\n",
                 num, __func__, ret);
             kfree(ctx);
@@ -154,6 +163,7 @@ static int dxrt_dev_release(struct inode *i, struct file *f)
             dx_sgdma_unregister_owner(ctx);
             dx_sgdma_deinit(num);
         }
+        dxrt_fast_release(ctx);
         dx_pcie_put(ctx->binding);
     }
 
@@ -233,10 +243,12 @@ static ssize_t dxrt_dev_write(struct file *f, const char __user *buf, size_t len
             return -ENOMEM;
         }    
         if (len != sizeof(dxrt_request_t)) {
+            kfree(entry);
             printk(KERN_ALERT "Invalid request size: %lu\n", len);
             return -EINVAL;
         }
         if (copy_from_user(&(entry->request), buf, len)) {
+            kfree(entry);
             printk(KERN_ALERT "Failed to copy request data from user space\n");
             return -EFAULT;
         }        
@@ -266,6 +278,8 @@ static int dxrt_dev_mmap(struct file *f, struct vm_area_struct *vma)
     if (!dx || (ctx->binding && dx_pcie_detached(ctx->binding)))
         return -ENODEV;
     pr_debug( "%s: %s\n", f->f_path.dentry->d_iname, __func__);
+    if (dx->type == DX_ACC)
+        return dxrt_fast_mmap(ctx, vma);
     if(dx->type==DX_STD)
     {
         struct dxnpu *npu = dx->npu;
@@ -332,6 +346,9 @@ static long dxrt_dev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
     if (!dx || (ctx->binding && dx_pcie_detached(ctx->binding)))
         return -ENODEV;
     pr_debug( "%s: ioctl() cmd %d\n", f->f_path.dentry->d_iname, cmd);    
+    if (ctx->binding && (cmd == DXRT_IOCTL_FAST_CAPS || cmd == DXRT_IOCTL_FAST_PLAN ||
+                         cmd == DXRT_IOCTL_EXEC_SYNC || cmd == DXRT_IOCTL_EXEC_BATCH))
+        return dxrt_fast_ioctl(ctx, cmd, arg);
     if (_IOC_TYPE(cmd) != DXRT_IOCTL_MAGIC || \
         _IOC_NR(cmd) >= DXRT_IOCTL_MAX)
     {
@@ -351,15 +368,26 @@ static long dxrt_dev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
                 struct dw_edma *dw __free(dx_pcie_io) =
                     ctx->binding ? dx_pcie_io_begin(dx->id, ctx->binding) : NULL;
 
+                long rc;
+
                 if (ctx->binding) {
                     if (!dw)
                         return -ENODEV;
                     if (!dx_pcie_ready(dw))
                         return -EAGAIN;
-                    if (dx_pcie_test_and_clear_init_completed(dx->id))
-                        dxrt_device_init(dx);
                 }
-                return message_handler_general(dx, &msg, ctx);
+                if (!down_read_trylock(&ctx->fast_gate))
+                    return -EBUSY;
+                if (ctx->fast && !(msg.cmd == DXRT_CMD_SCHEDULE &&
+                                    msg.sub_cmd == DX_SCHED_DELETE))
+                    rc = -EBUSY;
+                else {
+                    if (ctx->binding && !ctx->fast && dx_pcie_test_and_clear_init_completed(dx->id))
+                        dxrt_device_init(dx);
+                    rc = message_handler_general(dx, &msg, ctx);
+                }
+                up_read(&ctx->fast_gate);
+                return rc;
                 // return message_handler[msg.cmd](dx, msg.data);
             }
             else
@@ -474,6 +502,7 @@ static void remove_dxrt_device(struct dxrt_driver *drv, struct dxdev* dxdev)
     dxrt_sysfs_detach(dxdev);
     dxrt_recovery_state_deinit(dxdev);
 #endif
+    clear_queue_list(dxdev);
     device_destroy(drv->dev_class, drv->dev_num + dxdev->id);
     cdev_del(&dxdev->cdev);
     kfree(dxdev);

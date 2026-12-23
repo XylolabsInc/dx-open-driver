@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
  * DeepX eDMA PCIe driver
@@ -25,6 +27,9 @@ struct dw_edma_done {
 };
 
 struct dw_edma_info {
+	size_t profile_len;
+	int profile_npu;
+	bool profile_write;
 	struct list_head		channels;
 	struct mutex			lock;
 	bool					init;
@@ -41,7 +46,7 @@ struct dw_edma_info {
 };
 
 extern int dw_edma_run(struct dx_dma_io_cb * cb, struct dma_chan *dma_ch, int dev_n, int ch);
-extern int dw_edma_dma_allocation(int dma_ch_id, int npu_id, struct dma_chan **_chan);
+extern int dw_edma_dma_allocation(struct dma_chan *target, struct dma_chan **selected);
 extern void dw_edma_dma_deallocation(struct dma_chan **_chan);
 
 extern int dw_edma_thread_init(int dev_n);

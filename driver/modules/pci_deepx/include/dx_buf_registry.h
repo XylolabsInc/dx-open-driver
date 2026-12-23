@@ -1,4 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
  * DeepX eDMA PCIe driver
@@ -67,6 +69,9 @@ void dx_buf_registry_del_device(int dev_id);
 int dx_buf_registry_acquire(int dev_id, const void __user *va, size_t len,
 			    bool write, struct sg_table *sgt_out,
 			    struct dx_reg_buf **reg_out);
+
+int dx_buf_borrow_owned(int id, u64 va, size_t len, bool write, void *owner,
+                        struct sg_table *table, struct dx_reg_buf **out);
 
 void dx_buf_registry_release(struct dx_reg_buf *reg);
 

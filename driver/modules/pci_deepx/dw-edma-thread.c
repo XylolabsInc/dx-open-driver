@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Copyright (c) 2022-2023 DeepX, Inc. and/or its affiliates.
  * DeepX eDMA PCIe driver
@@ -19,6 +21,7 @@
 #include "dw-edma-thread.h"
 #include "dx_util.h"
 #include "dx_sgdma_cdev.h"
+#include <linux/sched/signal.h>
 #include "dx_lib.h"
 #include "dx_message.h"
 
@@ -313,6 +316,19 @@ static long dw_edma_wait_done(struct dw_edma_info *info,
 	if (!slice)
 		slice = 1;
 	deadline = jiffies + total;
+	if (interruptible && info->cb->fast && info->cb->spin_us) {
+		u64 end = ktime_get_ns() + (u64)info->cb->spin_us * NSEC_PER_USEC;
+
+		do {
+			if (smp_load_acquire(&done->done))
+				return 1;
+			if (need_resched() || fatal_signal_pending(current) ||
+			    READ_ONCE(dw_chan->hw_err) ||
+			    atomic_read(&dw->recovery_epoch) != start_epoch)
+				break;
+			cpu_relax();
+		} while (ktime_get_ns() < end);
+	}
 	last_done_isr = atomic64_read(&dw_chan->done_isr_cnt);
 	last_done_replay = atomic64_read(&dw_chan->done_replay_cnt);
 	last_status_seen = atomic64_read(&dw_chan->done_status_seen_cnt);
@@ -365,11 +381,14 @@ static long dw_edma_wait_done(struct dw_edma_info *info,
 static void dw_edma_callback(void *arg)
 {
 	struct dw_edma_info *info = arg;
-	dbg_tfr("[%s]\n", __func__);
-	dx_pcie_end_profile(PCIE_ISR_EXEC_T, info->cb->len, info->dev_n, info->cb->npu_id, info->cb->write);
+	size_t len = READ_ONCE(info->profile_len);
+	int npu = READ_ONCE(info->profile_npu);
+	bool write = READ_ONCE(info->profile_write);
 
-	dx_pcie_start_profile(PCIE_WAKEUP_LATENCY_T, info->cb->len, info->dev_n, info->cb->npu_id, info->cb->write);
-	WRITE_ONCE(info->dma_done.done, true);
+	/* The per-channel record outlives the submitting thread's stack. */
+	dx_pcie_end_profile(PCIE_ISR_EXEC_T, len, info->dev_n, npu, write);
+	dx_pcie_start_profile(PCIE_WAKEUP_LATENCY_T, len, info->dev_n, npu, write);
+	smp_store_release(&info->dma_done.done, true);
 	wake_up(info->dma_done.wait);
 }
 
@@ -649,7 +668,7 @@ static int dw_edma_sg_process(struct dw_edma_info *info,
 {
 	struct dma_async_tx_descriptor *txdesc;
 	struct dw_edma_done *done;
-	struct dma_slave_config	sconf;
+	struct dma_slave_config sconf = {};
 	enum dma_status status;
 	struct scatterlist *sg;
 	struct sg_table	*sgt;
@@ -696,8 +715,7 @@ static int dw_edma_sg_process(struct dw_edma_info *info,
 	}
 
 	info->done = false;
-	info->dma_done.wait = &info->done_wait;
-	init_waitqueue_head(&info->done_wait);
+
 
 	done = &info->dma_done;
 	dev = chan->device->dev;
@@ -795,7 +813,11 @@ static int dw_edma_sg_process(struct dw_edma_info *info,
 
 	sconf.direction = DMA_TRANS_NONE; /* remote DMA (Device <-> Host Memory) */
 
-	dmaengine_slave_config(chan, &sconf);
+	ret = dmaengine_slave_config(chan, &sconf);
+	if (ret) {
+		cb->result = -EIO;
+		goto err_stats;
+	}
 	dbg_tfr("%s: addr(physical) src=%pa, dst=%pa\n",
 		dma_chan_name(chan), &sconf.src_addr, &sconf.dst_addr);
 
@@ -862,8 +884,9 @@ static int dw_edma_sg_process(struct dw_edma_info *info,
 
 #ifdef DMA_PERF_MEASURE
 	/* send pointer to measure a performace */
-	if (g_perf_enabled)
-		dw_chan->chip->dw->irq[0].data[info->cb->npu_id][info->cb->write] = info;
+	if (g_perf_enabled) {
+		WRITE_ONCE(dw_chan->chip->dw->irq[0].data[cb->npu_id][cb->write], info);
+	}
 #endif
 
 	/* Publish waitqueue so recovery (dx_pcie_reset_dma_channels) can
@@ -887,7 +910,7 @@ static int dw_edma_sg_process(struct dw_edma_info *info,
 
 	/* Thread waits here for transfer completion or exists by timeout */
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))
-	if (policy == SCHED_NORMAL)
+	if (!cb->fast && policy == SCHED_NORMAL)
 		sched_set_fifo(current);
 #endif
 
@@ -898,7 +921,7 @@ static int dw_edma_sg_process(struct dw_edma_info *info,
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0))
 	/* Demote after the measurement: the rq lock and RT->CFS re-enqueue (and the
 	 * preemption it may trigger) is scheduler cost, not wakeup latency. */
-	if (policy == SCHED_NORMAL)
+	if (!cb->fast && policy == SCHED_NORMAL)
 		sched_set_normal(current, nice);
 #endif
 
@@ -1083,7 +1106,7 @@ err_alloc_descs:
 	 * transfer. Note this must key off cb->registered and not cb->pre_mapped:
 	 * the kernel-buffer path also sets pre_mapped but allocates a fresh table
 	 * per call and relies on this free. */
-	if (!cb->registered)
+	if (!cb->registered && !cb->fast)
 		sg_free_table(sgt);
 	dx_pcie_end_profile(PCIE_SG_FREE_T, cb->len, info->dev_n, cb->npu_id, cb->write);
 	info->done = true; 
@@ -1092,87 +1115,27 @@ err_alloc_descs:
 }
 
 /* Optimized channel lookup with device ID pre-check */
-static bool dw_edma_ch_filter_optimized(struct dma_chan *chan, void *filter_data)
+static bool dw_edma_match_chan(struct dma_chan *chan, void *target)
 {
-	struct {
-		int expected_dev_id;
-		int expected_npu_id;
-		char expected_name[32];
-	} *filter_info = filter_data;
-	const char *name;
-
-	if (!chan || !filter_info || !chan->device || !chan->dev)
-		return false;
-
-	/* Quick device ID check first */
-	if (chan->device->dev_id != filter_info->expected_dev_id) {
-		return false;
-	}
-
-	name = dma_chan_name(chan);
-	if (!name)
-		return false;
-
-	/* Then name comparison */
-	if (strcmp(name, filter_info->expected_name) == 0) {
-		dbg_tfr("DMA channel match found: %s (dev_id: %d)\n", 
-			name, chan->device->dev_id);
-		return true;
-	}
-	return false;
+	return chan == target;
 }
 
-int dw_edma_dma_allocation(int dma_ch_id, int npu_id, struct dma_chan **_chan)
+int dw_edma_dma_allocation(struct dma_chan *target, struct dma_chan **selected)
 {
 	dma_cap_mask_t mask;
-	struct {
-		int expected_dev_id;
-		int expected_npu_id;
-		char expected_name[32];
-	} filter_info;
 	int ret = 0;
 
-#ifndef CONFIG_CMA_SIZE_MBYTES
-	dbg_tfr("CMA not present/activated! Contiguous Memory may fail to be allocated\n");
-#endif
-	if (!_chan)
+	if (!target || !target->device || !selected)
 		return -EINVAL;
-
-	/* Validate NPU ID range - only 0~3 are supported */
-	if (npu_id < 0 || npu_id >= 4 || dma_ch_id < 0) {
-		pr_err("Invalid NPU ID: %d (only 0~3 supported)\n", npu_id);
-		return -EINVAL;
-	}
-
-	/* Protect concurrent allocation attempts with mutex */
 	mutex_lock(&dma_allocation_mutex);
-
-	/* Search dma channel */
-	dbg_tfr("[DMA_ALLOC] dma%dchan%d allocation request\n", dma_ch_id, npu_id);
-
-	if (!(*_chan)) {
+	if (!*selected) {
 		dma_cap_zero(mask);
-		dma_cap_set(DMA_SLAVE, mask);      /*Scatter Gather Mode*/
-		dma_cap_set(DMA_CYCLIC, mask);     /*Cyclic Mode*/
+		dma_cap_set(DMA_SLAVE, mask);
 		dma_cap_set(DMA_PRIVATE, mask);
-		dma_cap_set(DMA_INTERLEAVE, mask);
-
-		/* Try optimized filter first */
-		filter_info.expected_dev_id = dma_ch_id;
-		filter_info.expected_npu_id = npu_id;
-		snprintf(filter_info.expected_name, sizeof(filter_info.expected_name),
-			EDMA_CHANNEL_NAME, dma_ch_id, npu_id);
-
-		(*_chan) = dma_request_channel(mask, dw_edma_ch_filter_optimized,
-					&filter_info);
-		if (*_chan) {
-			dbg_tfr("[DMA_ALLOC] SUCCESS: dma%dchan%d allocated\n", dma_ch_id, npu_id);
-		} else {
-			pr_err("[DMA_ALLOC] FAILED: dma%dchan%d not found\n", dma_ch_id, npu_id);
-			ret = -ENODEV;
-		}
+		*selected = dma_request_channel(mask, dw_edma_match_chan, target);
 	}
-
+	if (*selected != target)
+		ret = -ENODEV;
 	mutex_unlock(&dma_allocation_mutex);
 	return ret;
 }
@@ -1195,6 +1158,9 @@ int dw_edma_run(struct dx_dma_io_cb * cb, struct dma_chan *dma_ch, int dev_n, in
 	struct dw_edma_info *info;
 	int ret = 0;
 
+	if (!cb || !dma_ch || (unsigned int)cb->npu_id >= EDMA_MAX_WR_CH ||
+	    (unsigned int)ch >= EDMA_CH_END)
+		return -EINVAL;
 	if (dev_n < 0 || dev_n >= MAX_DEV_NUM) {
 		pr_err("[ERR] dw_edma_run: dev_n %d out of range\n", dev_n);
 		return -EINVAL;
@@ -1208,10 +1174,14 @@ int dw_edma_run(struct dx_dma_io_cb * cb, struct dma_chan *dma_ch, int dev_n, in
 		pr_err("DMA is running (BUSY:dev#%d, npu#%d, ch:%d) : %d\n", dev_n, cb->npu_id, ch, ret);
 	} else {
 		dbg_tfr("DMA is Ready to tranfser datas (dev#%d, npu#%d, ch:%d)\n", dev_n, cb->npu_id, ch);
+		WRITE_ONCE(info->profile_len, cb->len);
+		WRITE_ONCE(info->profile_npu, cb->npu_id);
+		WRITE_ONCE(info->profile_write, cb->write);
 		info->cb = cb;
 		dx_pcie_start_profile(PCIE_KERNEL_DMA_TOTAL_T, info->cb->len, info->dev_n, info->cb->npu_id, info->cb->write);
 		ret = dw_edma_sg_process(info, dma_ch);
-		dx_pcie_end_profile(PCIE_KERNEL_DMA_TOTAL_T, info->cb->len, info->dev_n, info->cb->npu_id, info->cb->write);
+		dx_pcie_end_profile(PCIE_KERNEL_DMA_TOTAL_T, cb->len, info->dev_n, cb->npu_id, cb->write);
+		info->cb = NULL;
 
 	}
 	mutex_unlock(&info->lock);
@@ -1249,6 +1219,8 @@ void dw_edma_thread_probe(void)
 			for (k = 0; k < EDMA_CH_END; k++) {
 				INIT_LIST_HEAD(&test_info[i][j][k].channels);
 				mutex_init(&test_info[i][j][k].lock);
+				init_waitqueue_head(&test_info[i][j][k].done_wait);
+				test_info[i][j][k].dma_done.wait = &test_info[i][j][k].done_wait;
 			}
 		}
 	}
