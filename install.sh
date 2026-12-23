@@ -102,6 +102,14 @@ if [[ $ACTION == "uninstall" ]]; then
         dkms remove -m "$pkg" -v "$ver" --all
     done < <(dkms status 2>/dev/null | awk -F'[,:/ ]+' '$1 == "dxm1-open" {print $1 "/" $2}' | sort -u)
     rm -rf /usr/src/dxm1-open-*
+    # Remove the boot line only if the file holds nothing else and DEEPX's package does not need it.
+    conf=/etc/modprobe.d/dx_dma.conf
+    if [[ -f $conf && $(cat "$conf") == "softdep dx_dma post: dxrt_driver" ]] &&
+        ! dkms status 2>/dev/null | grep "^dxrt-driver-dkms/" >/dev/null &&
+        [[ $(dpkg-query -W -f '${db:Status-Status}' dxrt-driver-dkms 2>/dev/null || true) != installed ]]; then
+        rm -f "$conf"
+        echo "Removed $conf."
+    fi
     echo "Removed dxm1-open."
     exit 0
 fi

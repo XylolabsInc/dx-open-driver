@@ -22,7 +22,7 @@ run() {  # STATUS_TEXT "SOURCE FOLDERS" [OPTIONS]: sets out and rc
     if [[ -n ${edit:-} ]]; then echo x >> "$tmp/src/dxm1-open-$version/dkms.conf"; fi
     printf '%s' "$text" > "$tmp/status"
     rc=0
-    out=$(PATH="$tmp/bin:$PATH" DXM1_REMOVE_OLD=0 DXM1_USR_SRC="$tmp/src" bash "$here/install.sh" --dry-run "$@" 2>&1) || rc=$?
+    out=$(PATH="$tmp/bin:$PATH" DXM1_REMOVE_OLD=0 DXM1_USR_SRC="$tmp/src" DXM1_BOOT_CONF="$tmp/dx_dma.conf" bash "$here/install.sh" --dry-run "$@" 2>&1) || rc=$?
     for d in $dirs; do [[ -d $tmp/src/$d ]] || { echo "FAIL: $d was deleted" >&2; exit 1; }; done
     [[ ! -e $tmp/calls ]] || { echo "FAIL: dkms was called: $(cat "$tmp/calls")" >&2; exit 1; }
 }
@@ -78,3 +78,13 @@ edit=
 run "dxm1-open/$version: broken
 " ""
 has source-missing "is missing"; has source-missing "prepare.sh $tmp/src/dxm1-open-$version"; code source-missing 1
+
+line="softdep dx_dma post: dxrt_driver"
+run "" ""
+has boot-line-missing "would write $tmp/dx_dma.conf"; [[ ! -e $tmp/dx_dma.conf ]] || { echo "FAIL boot-line-missing: dry run wrote it" >&2; exit 1; }; code boot-line-missing 0
+echo "$line" > "$tmp/dx_dma.conf"
+run "" ""
+hasnt boot-line-there "dx_dma.conf"; code boot-line-there 0
+echo "options dx_dma x=1" > "$tmp/dx_dma.conf"
+run "" ""
+has boot-line-other "was not changed"; has boot-line-other "  $line"; [[ $(cat "$tmp/dx_dma.conf") == "options dx_dma x=1" ]] || { echo "FAIL boot-line-other: file changed" >&2; exit 1; }; code boot-line-other 0

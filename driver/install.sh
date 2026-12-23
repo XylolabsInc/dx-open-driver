@@ -10,6 +10,7 @@ name=dxm1-open
 version=3.3.0
 usr_src=${DXM1_USR_SRC:-/usr/src}  # changed by tests/install-plan.sh only
 src=$usr_src/$name-$version
+boot_conf=${DXM1_BOOT_CONF:-/etc/modprobe.d/dx_dma.conf}  # changed by tests/install-plan.sh only
 remove_old=${DXM1_REMOVE_OLD:-0}  # set by install.sh --thunderbolt --remove-old
 dry_run=0
 for arg in "$@"; do
@@ -52,6 +53,24 @@ if [[ $newest != "$version" && $remove_old -eq 0 ]]; then
     exit 1
 fi
 
+# At boot, Linux loads dx_dma for the card, but nothing loads dxrt_driver without this line.
+# DEEPX's package writes the same file. A file with other content is left alone.
+boot_line="softdep dx_dma post: dxrt_driver"
+set_boot_line() {
+    if [[ -e $boot_conf || -L $boot_conf ]]; then
+        if ! grep -qxF "$boot_line" "$boot_conf" 2>/dev/null; then
+            echo "$boot_conf has other content and was not changed. To load dxrt_driver at boot, add this line to it:" >&2
+            echo "  $boot_line" >&2
+        fi
+    elif [[ $dry_run -eq 1 ]]; then
+        echo "Dry run: would write $boot_conf, which loads dxrt_driver at boot."
+    elif (umask 022; echo "$boot_line" > "$boot_conf") 2>/dev/null; then
+        echo "Wrote $boot_conf, which loads dxrt_driver at boot."
+    else
+        echo "WARNING: could not write $boot_conf. Without it, run modprobe dxrt_driver after a reboot." >&2
+    fi
+}
+
 # The same version number with other source would stay in use unnoticed.
 check_source() {
     local fresh
@@ -93,6 +112,7 @@ fi
 if [[ $installed -eq 1 ]]; then echo "$name $version is already installed for $kernel. The driver in use is not changed."; fi
 if [[ $dry_run -eq 1 ]]; then
     if [[ $installed -eq 0 ]]; then echo "Dry run: would install $name $version for $kernel."; fi
+    set_boot_line
     echo "Dry run: nothing was changed."
     exit 0
 fi
@@ -124,6 +144,7 @@ tidy() {
 }
 if [[ $installed -eq 1 ]]; then
     modprobe dxrt_driver
+    set_boot_line
     tidy
     exit 0
 fi
@@ -202,6 +223,7 @@ depmod -a "$kernel"
 modprobe dxrt_driver
 step=done
 echo "$name $version is installed and loaded."
+set_boot_line
 tidy
 
 dkms status -m "$name" || true
