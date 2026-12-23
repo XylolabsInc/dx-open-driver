@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0
+# Modified 2026-12-23 by Jiyong Youn (hletrd), Xylolabs Inc.: DX-M1 only.
 #  DeepX AI accelerators RT driver
 
 ccflags-y += -I$(src)/../include
@@ -10,12 +11,6 @@ ccflags-y += -DIS_ACCELERATOR=1
 ccflags-y += -DIS_STANDALONE=0
 ccflags-y += -DDEVICE_TYPE=0
 ccflags-y += -DDEVICE_VARIANT=DX_M1
-else ifeq ($(CONFIG_DX_AI_STAND_V3),y)
-ccflags-y += -DIS_ACCELERATOR=0
-ccflags-y += -DIS_STANDALONE=1
-ccflags-y += -DDEVICE_TYPE=1
-ccflags-y += -DDEVICE_VARIANT=DX_V3
-ccflags-y += -DNUM_DEVICES=2
 else
 $(error Error: No selected device)
 endif
@@ -31,7 +26,5 @@ dxrt_driver-y := dxrt_drv.o dxrt_drv_cdev.o \
 		dxrt_sched.o dxrt_drv_dl.o
 
 dxrt_driver-$(CONFIG_DX_AI_ACCEL_M1) += dxrt_drv_recovery.o
-
-dxrt_driver-$(CONFIG_DX_AI_STAND_V3) += dxrt_drv_npu.o dxrt_drv_thread.o dxrt_drv_npu_v3.o
 
 obj-$(CONFIG_DX_AI_ACCEL_RT) += dxrt_driver.o
