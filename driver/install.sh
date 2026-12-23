@@ -52,6 +52,33 @@ if [[ $newest != "$version" && $remove_old -eq 0 ]]; then
     exit 1
 fi
 
+# The same version number with other source would stay in use unnoticed.
+check_source() {
+    local fresh
+    if [[ ! -e $src ]]; then
+        if ! grep -qxF "$version" <<<"$registered"; then return; fi
+        # DKMS calls this state "broken" and removes nothing until the source is back.
+        cat >&2 <<EOF
+DKMS lists $name $version, but its source folder $src is missing. Nothing was changed.
+Run these as root and install again:
+  bash $here/prepare.sh $src
+  dkms remove $name/$version --all
+EOF
+        exit 1
+    fi
+    if [[ ! -r $src || ! -x $src ]]; then return; fi  # a dry run without root
+    fresh=$(mktemp -d "${TMPDIR:-/tmp}/dxm1-open-dkms.XXXXXXXX")
+    bash "$here/prepare.sh" "$fresh"
+    if diff -r "$fresh" "$src" >/dev/null 2>&1; then rm -rf "$fresh"; return; fi
+    rm -rf "$fresh"
+    echo "$src holds another build of $name $version. Nothing was changed." >&2
+    echo "To replace it, run as root and install again:" >&2
+    if grep -qxF "$version" <<<"$registered"; then echo "  dkms remove $name/$version --all" >&2; fi
+    echo "  mv $src $src.old" >&2
+    exit 1
+}
+if [[ $dry_run -eq 1 || $EUID -eq 0 ]]; then check_source; fi
+
 if [[ -n $old$vendor ]]; then
     if [[ $remove_old -eq 1 ]]; then echo "--remove-old deletes these other driver versions:"; else echo "Other driver versions found. Their sources are kept:"; fi
     for v in $old; do echo "  $name $v ($usr_src/$name-$v)"; done
@@ -95,23 +122,7 @@ tidy() {
         if [[ $vendor_failed != *" $v "* ]]; then rm -rf "${usr_src:?}/dxrt-driver-dkms-$v"; fi
     done
 }
-# The same version number with other source would stay in use unnoticed.
-check_source() {  # DIR: a fresh copy of this release
-    if [[ ! -e $src ]] && ! grep -qxF "$version" <<<"$registered"; then return; fi
-    if diff -r "$1" "$src" >/dev/null 2>&1; then return; fi
-    cat >&2 <<EOF
-Another build of $name $version is on this PC: $src is missing or differs from this release.
-To replace it, run these as root and install again:
-  dkms remove $name/$version --all
-  mv $src $src.old
-EOF
-    exit 1
-}
 if [[ $installed -eq 1 ]]; then
-    stage=$(mktemp -d "${TMPDIR:-/tmp}/dxm1-open-dkms.XXXXXXXX")
-    trap 'rm -rf "$stage"' EXIT
-    bash "$here/prepare.sh" "$stage"
-    check_source "$stage"
     modprobe dxrt_driver
     tidy
     exit 0
@@ -159,7 +170,6 @@ trap finish EXIT
 
 # Build the new version while the old one still runs.
 bash "$here/prepare.sh" "$stage"
-check_source "$stage"
 if [[ ! -e $src ]]; then
     created=1
     cp -R "$stage" "$src"

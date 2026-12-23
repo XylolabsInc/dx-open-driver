@@ -16,7 +16,10 @@ run() {  # STATUS_TEXT "SOURCE FOLDERS" [OPTIONS]: sets out and rc
     shift 2
     rm -rf "$tmp/src"
     mkdir "$tmp/src"
-    for d in $dirs; do mkdir "$tmp/src/$d"; done
+    for d in $dirs; do
+        if [[ $d == "dxm1-open-$version" ]]; then bash "$here/driver/prepare.sh" "$tmp/src/$d"; else mkdir "$tmp/src/$d"; fi
+    done
+    if [[ -n ${edit:-} ]]; then echo x >> "$tmp/src/dxm1-open-$version/dkms.conf"; fi
     printf '%s' "$text" > "$tmp/status"
     rc=0
     out=$(PATH="$tmp/bin:$PATH" DXM1_REMOVE_OLD=0 DXM1_USR_SRC="$tmp/src" bash "$here/install.sh" --dry-run "$@" 2>&1) || rc=$?
@@ -65,3 +68,13 @@ has other-kernel "would install dxm1-open $version"; code other-kernel 0
 run "dxm1-open/3.2.2, $k: installed
 " "dxm1-open-3.2.2 dxm1-open-backup dxm1-open-99.0.0"
 hasnt unknown-folders "backup"; has unknown-folders "dxm1-open 99.0.0"; code unknown-folders 0
+edit=1
+run "dxm1-open/$version, $k: installed
+" "dxm1-open-$version"
+has other-source "holds another build"; has other-source "dkms remove dxm1-open/$version --all"; hasnt other-source "already installed"; code other-source 1
+run "" "dxm1-open-$version"
+has other-source-unregistered "mv $tmp/src/dxm1-open-$version"; hasnt other-source-unregistered "dkms remove"; code other-source-unregistered 1
+edit=
+run "dxm1-open/$version: broken
+" ""
+has source-missing "is missing"; has source-missing "prepare.sh $tmp/src/dxm1-open-$version"; code source-missing 1
