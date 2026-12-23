@@ -95,7 +95,23 @@ tidy() {
         if [[ $vendor_failed != *" $v "* ]]; then rm -rf "${usr_src:?}/dxrt-driver-dkms-$v"; fi
     done
 }
+# The same version number with other source would stay in use unnoticed.
+check_source() {  # DIR: a fresh copy of this release
+    if [[ ! -e $src ]] && ! grep -qxF "$version" <<<"$registered"; then return; fi
+    if diff -r "$1" "$src" >/dev/null 2>&1; then return; fi
+    cat >&2 <<EOF
+Another build of $name $version is on this PC: $src is missing or differs from this release.
+To replace it, run these as root and install again:
+  dkms remove $name/$version --all
+  mv $src $src.old
+EOF
+    exit 1
+}
 if [[ $installed -eq 1 ]]; then
+    stage=$(mktemp -d "${TMPDIR:-/tmp}/dxm1-open-dkms.XXXXXXXX")
+    trap 'rm -rf "$stage"' EXIT
+    bash "$here/prepare.sh" "$stage"
+    check_source "$stage"
     modprobe dxrt_driver
     tidy
     exit 0
@@ -143,15 +159,11 @@ trap finish EXIT
 
 # Build the new version while the old one still runs.
 bash "$here/prepare.sh" "$stage"
-if [[ -e $src ]]; then
-    if ! diff -r "$stage" "$src" >/dev/null; then
-        echo "$src exists and differs from this release. Move it away and run this again." >&2
-        exit 1
-    fi
-else
+check_source "$stage"
+if [[ ! -e $src ]]; then
     created=1
     cp -R "$stage" "$src"
-    chmod 0755 "$src"
+    chmod -R u=rwX,go=rX "$src"
     chown -R root:root "$src"
 fi
 if ! grep -qxF "$version" <<<"$registered"; then
