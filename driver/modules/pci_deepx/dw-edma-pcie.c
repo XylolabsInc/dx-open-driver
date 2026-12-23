@@ -868,6 +868,7 @@ static void dx_dma_pcie_remove(struct pci_dev *pdev)
 
 	dx_dma_remove(chip, mmio_safe);
 	dx_buf_registry_del_device(dw->idx);
+	dx_fast_quiesced(dw, LONG_MAX);
 	dx_dma_sysfs_device_release(pdev);
 	pci_set_drvdata(pdev, NULL);
 	dx_dev_list_remove(dw);

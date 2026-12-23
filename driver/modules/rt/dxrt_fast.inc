@@ -99,6 +99,7 @@ struct dx_fast_state {
 	bool failed;
 	/* The window may still be a DMA target (a polled block did not stop). */
 	bool keep_window;
+	long keep_seq;		/* dx_fast_quiesce_seq() after the last failed stop */
 	/* Per-queue geometry (FAST_OPT_SUBMIT), dropped when SCHEDULE runs. */
 	u32 capacity[DX_NORMAL_QUEUE_MAX], geom_ok, geom_gen;
 	bool mmio64;
@@ -324,10 +325,9 @@ void dxrt_fast_release(struct dxrt_file_ctx *ctx, bool live)
 	for (i = 0; i < DX_FAST_PLANS; ++i)
 		kfree(s->plans[i]);
 	dx_fast_responses(ctx->binding, 0);
-	if (s->keep_window)
-		pr_err("dx_fast: leaking the DMA window, a polled transfer could not be stopped\n");
-	else
-		dx_fast_window_free(s->window);
+	/* Held until a later channel reset when a polled transfer could not
+	 * be stopped; ctx->binding stays referenced until the file is gone. */
+	dx_fast_window_retire(ctx->binding, s->window, s->keep_window, s->keep_seq);
 	kvfree(s);
 	ctx->fast = NULL;
 }
@@ -940,6 +940,14 @@ static void fast_trace_end(struct dxrt_file_ctx *ctx)
 	memcpy((u8 *)ctx->fast->results + DX_FT_PAGE_OFFSET, t->t, sizeof(t->t));
 }
 
+static void fast_keep(struct dxrt_file_ctx *ctx, const struct dx_fast_xfer *x)
+{
+	if (x->unsafe) {
+		ctx->fast->keep_window = true;
+		ctx->fast->keep_seq = dx_fast_quiesce_seq(ctx->binding);
+	}
+}
+
 static int fast_copy(struct dxrt_file_ctx *ctx, struct dx_fast_xfer *x, bool write)
 {
 	struct dx_fast_state *s = ctx->fast;
@@ -1046,7 +1054,7 @@ static int fast_finish(struct dxrt_file_ctx *ctx, int ret)
 		struct dx_fast_xfer x = {};
 
 		ret = fast_copy(ctx, &x, false);
-		s->keep_window |= x.unsafe;
+		fast_keep(ctx, &x);
 	}
 	j->plan = NULL;
 	fast_trace_end(ctx);
@@ -1098,7 +1106,7 @@ static int fast_execute(struct dxrt_file_ctx *ctx, const struct dx_fast_plan *p,
 		if (!ret)
 			ret = err;
 	}
-	s->keep_window |= x.unsafe;
+	fast_keep(ctx, &x);
 	if (!ret && async && fast_alive(ctx) && !atomic_read(&ctx->terminating) &&
 	    !fatal_signal_pending(current))
 		return 0;

@@ -553,6 +553,8 @@ int dx_pcie_reset_dma_channels(int dev_id)
 {
 	struct dw_edma *dw = dx_dev_list_get(dev_id);
 	int i, ret, err = 0;
+	bool quiet = true;
+	long seq;
 
 	if (!dw) {
 		pr_err("[ERR] not found deepx pcie struct for dev_id %d\n", dev_id);
@@ -587,6 +589,8 @@ int dx_pcie_reset_dma_channels(int dev_id)
 			__func__, dev_id);
 		return -EAGAIN;
 	}
+	/* Anything abandoned before this point is covered by this attempt. */
+	seq = atomic_long_inc_return(&dw->fast_qs_started);
 	if (dw->ref_count == 0) {
 		bool stuck = false;
 
@@ -601,6 +605,9 @@ int dx_pcie_reset_dma_channels(int dev_id)
 		if (!stuck) {
 			pr_info("[%s] dev %d no active DMA users and no stuck channels, skip\n",
 				__func__, dev_id);
+			/* No channel allocated and none running: nothing can
+			 * still write to abandoned buffers. */
+			dx_fast_quiesced(dw, seq);
 			mutex_unlock(&dw->wr_lock);
 			return 0;
 		}
@@ -734,6 +741,7 @@ int dx_pcie_reset_dma_channels(int dev_id)
 			if (sbr_ret) {
 				pr_err("[%s] dev %d: endpoint reset failed (%d)\n",
 					__func__, dev_id, sbr_ret);
+				quiet = false;
 				if (!err)
 					err = sbr_ret;
 			} else {
@@ -773,6 +781,10 @@ int dx_pcie_reset_dma_channels(int dev_id)
 		dw->wr_dma_chan_locks[i].ch_in_use = false;
 		spin_unlock_irqrestore(&dw->wr_dma_chan_locks[i].ch_lock, flags);
 	}
+
+	/* Still not LIVE: no polled transfer started after the check above. */
+	if (quiet)
+		dx_fast_quiesced(dw, seq);
 
 	/* Allow new DMA submissions now that recovery is complete */
 	if (atomic_cmpxchg(&dw->dev_state, DX_DEV_RECOVERING, DX_DEV_LIVE) ==

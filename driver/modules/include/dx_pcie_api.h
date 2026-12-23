@@ -64,6 +64,10 @@ struct vm_area_struct;
 struct dx_fast_window *dx_fast_window_map(struct dw_edma *dw,
                                          struct vm_area_struct *vma, void **cpu);
 void dx_fast_window_free(struct dx_fast_window *w);
+long dx_fast_quiesce_seq(struct dw_edma *dw);
+void dx_fast_window_retire(struct dw_edma *dw, struct dx_fast_window *w,
+			   bool unsafe, long seq);
+void dx_fast_quiesced(struct dw_edma *dw, long seq);
 void dx_fast_responses(struct dw_edma *dw, u8 mode);
 int dx_fast_transfer(struct dw_edma *dw, struct dx_fast_window *w, void *owner,
                      u64 ep, u64 va, size_t offset, u32 len, bool write, u32 spin_us);

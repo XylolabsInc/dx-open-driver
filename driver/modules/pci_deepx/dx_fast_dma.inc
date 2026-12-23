@@ -35,6 +35,10 @@ struct dx_fast_window {
 	void *cpu;
 	dma_addr_t dma;
 	size_t bytes;
+	/* Retired with a transfer that could not be stopped. */
+	struct list_head held;
+	long held_seq;
+	int idx;
 	struct scatterlist sg;
 	/* Scratch space under fast_gate, never mapped to userspace. */
 	struct dx_fast_block blocks[DX_FAST_SG_BLOCKS];
@@ -50,6 +54,77 @@ void dx_fast_window_free(struct dx_fast_window *w)
 	kvfree(w);
 }
 EXPORT_SYMBOL_GPL(dx_fast_window_free);
+
+static LIST_HEAD(dx_fast_held);
+static DEFINE_SPINLOCK(dx_fast_held_lock);
+
+/* Reset attempt count. Read it after a stop failed and pass it back with
+ * the memory that the failed transfer may still target. */
+long dx_fast_quiesce_seq(struct dw_edma *dw)
+{
+	smp_mb();	/* read after the failed stop, never before */
+	return atomic_long_read(&dw->fast_qs_started);
+}
+EXPORT_SYMBOL_GPL(dx_fast_quiesce_seq);
+
+/* Drop a session window. One whose transfer could not be stopped (@unsafe,
+ * with @seq from dx_fast_quiesce_seq() after that failure) is freed only
+ * once a reset numbered above @seq has quiesced the engine; until then it
+ * stays on a held list instead of leaking until module unload.
+ */
+void dx_fast_window_retire(struct dw_edma *dw, struct dx_fast_window *w,
+			   bool unsafe, long seq)
+{
+	if (!w)
+		return;
+	if (unsafe && atomic_long_read(&dw->fast_qs_done) <= seq) {
+		w->held_seq = seq;
+		spin_lock(&dx_fast_held_lock);
+		/* Recheck under the lock: dx_fast_quiesced() publishes first. */
+		if (atomic_long_read(&dw->fast_qs_done) <= seq) {
+			list_add_tail(&w->held, &dx_fast_held);
+			spin_unlock(&dx_fast_held_lock);
+			pr_warn("dx_fast: dev %d holding a %zu-byte DMA window until the next channel reset\n",
+				w->idx, w->bytes);
+			return;
+		}
+		spin_unlock(&dx_fast_held_lock);
+	}
+	dx_fast_window_free(w);
+}
+EXPORT_SYMBOL_GPL(dx_fast_window_retire);
+
+/* Reset attempt @seq saw every channel idle or reset the endpoint, with
+ * dev_state not LIVE (or no channel allocated), so no polled transfer
+ * started since. Free what was abandoned before the attempt began.
+ * Callers hold dw->wr_lock, or pass @seq == LONG_MAX from PCI remove
+ * after the engine was quiesced and bus mastering stopped.
+ */
+void dx_fast_quiesced(struct dw_edma *dw, long seq)
+{
+	struct dx_fast_window *w, *tmp;
+	unsigned int freed = 0;
+	LIST_HEAD(doomed);
+
+	spin_lock(&dx_fast_held_lock);
+	if (atomic_long_read(&dw->fast_qs_done) < seq)
+		atomic_long_set(&dw->fast_qs_done, seq);
+	list_for_each_entry_safe(w, tmp, &dx_fast_held, held) {
+		if (w->idx == dw->idx && w->held_seq < seq)
+			list_move_tail(&w->held, &doomed);
+	}
+	spin_unlock(&dx_fast_held_lock);
+	list_for_each_entry_safe(w, tmp, &doomed, held) {
+		list_del(&w->held);
+		dx_fast_window_free(w);
+		freed++;
+	}
+	if (freed)
+		pr_info("dx_fast: dev %d freed %u held DMA windows after reset\n",
+			dw->idx, freed);
+	if (seq != LONG_MAX)
+		dx_buf_registry_reap_quarantined(dw->idx, seq);
+}
 
 struct dx_fast_window *dx_fast_window_map(struct dw_edma *dw,
 					  struct vm_area_struct *vma, void **cpu)
@@ -69,6 +144,8 @@ struct dx_fast_window *dx_fast_window_map(struct dw_edma *dw,
 		return ERR_PTR(-ENOMEM);
 	w->dev = get_device(dev);
 	w->bytes = size;
+	w->idx = dw->idx;
+	INIT_LIST_HEAD(&w->held);
 	/* Above the ABI 3 size, fail fast instead of compacting for an
 	 * order-10 block; userspace retries with a smaller window. */
 	w->cpu = dma_alloc_coherent(dev, size, &w->dma, GFP_KERNEL | __GFP_NOWARN |
@@ -425,7 +502,7 @@ failed:
 	dma_rmb();
 	if (x->reg) {
 		if (x->unsafe) {
-			dx_buf_quarantine(x->reg);
+			dx_buf_quarantine(x->reg, dx_fast_quiesce_seq(dw));
 			x->unsafe = false; /* the coherent window was never targeted */
 		} else {
 			dma_sync_sg_for_cpu(chan->chip->dev, x->sgl, x->orig_nents,

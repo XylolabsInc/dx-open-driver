@@ -502,6 +502,12 @@ struct dw_edma {
 	struct dma_chan_lock        wr_dma_chan_locks[EDMA_MAX_WR_CH];
 	atomic_t					dev_state;      /* enum dx_dev_state */
 	atomic_t					recovery_epoch; /* incremented on each DMA channel reset/recovery */
+	/* Polled transfers that could not be stopped keep their memory until
+	 * a channel reset that started after them has seen every channel
+	 * idle (or reset the endpoint): qs_started counts reset attempts,
+	 * qs_done holds the attempt number of the last successful one. */
+	atomic_long_t				fast_qs_started;
+	atomic_long_t				fast_qs_done;
 	bool						init_completed; /* lazy re-init trigger for RT module */
 	int 						ref_count;	/* external module reference count */
 

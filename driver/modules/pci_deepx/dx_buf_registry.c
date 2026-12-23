@@ -58,6 +58,8 @@ struct dx_reg_buf {
 	 * the first page no longer resolves to this one. */
 	struct page		*first_page;
 	atomic_t		inflight;
+	/* Reset attempt count when a stuck transfer was abandoned. */
+	long			quarantine_seq;
 };
 
 /*
@@ -479,16 +481,48 @@ err:
 	return rv;
 }
 
-/* A failed stop leaves the DMA mapping and memlock charge alive until
- * device teardown has quiesced the engine. Hide the registration from
- * lookups and owner purge, even if a later file reuses the owner address.
+/* A failed stop leaves the DMA mapping and memlock charge alive until a
+ * later channel reset or device teardown has quiesced the engine. Hide the
+ * registration from lookups and owner purge, even if a later file reuses
+ * the owner address. @seq is the reset attempt count read after the stop
+ * failed; only a reset numbered above it may free the entry.
  */
-void dx_buf_quarantine(struct dx_reg_buf *reg)
+void dx_buf_quarantine(struct dx_reg_buf *reg, long seq)
 {
 	spin_lock(&dx_reg_lock);
 	reg->owner = NULL;
+	reg->quarantine_seq = seq;
 	atomic_dec(&reg->inflight);
 	spin_unlock(&dx_reg_lock);
+}
+
+/* Reset attempt @seq found every channel of @dev_id idle or reset the
+ * endpoint. Free what was quarantined before that attempt started.
+ */
+void dx_buf_registry_reap_quarantined(int dev_id, long seq)
+{
+	struct dx_reg_buf *reg, *tmp;
+	unsigned int freed = 0;
+	LIST_HEAD(doomed);
+
+	spin_lock(&dx_reg_lock);
+	list_for_each_entry_safe(reg, tmp, &dx_reg_list, node) {
+		if (reg->owner || reg->dev_id != dev_id ||
+		    reg->quarantine_seq >= seq || atomic_read(&reg->inflight))
+			continue;
+		dx_reg_unlink(reg);
+		list_add_tail(&reg->node, &doomed);
+	}
+	spin_unlock(&dx_reg_lock);
+
+	list_for_each_entry_safe(reg, tmp, &doomed, node) {
+		list_del(&reg->node);
+		dx_reg_free(reg);
+		freed++;
+	}
+	if (freed)
+		pr_info("dx_buf: dev %d freed %u quarantined registrations after reset\n",
+			dev_id, freed);
 }
 
 /* Lock-free: the caller owns an in-flight count, so the entry cannot go away. */
