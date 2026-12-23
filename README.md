@@ -43,6 +43,8 @@ module: dx_dma loaded
 module: dxrt_driver loaded
 ```
 
+With v0.1.3, `--status` also prints `devices: none (/dev/dxrt* absent)` after a good install. If `/dev/dxrt0` is listed above that line, ignore it.
+
 DKMS rebuilds the modules after each kernel update if the headers for the new kernel are installed. On Debian, `sudo apt install linux-headers-amd64` keeps them up to date. DEEPX's own `dxrt-driver-dkms` is taken out of DKMS, because it would replace them at the next boot.
 
 The sources of other `dxm1-open` versions and of DEEPX's package are kept. To see them before you install, run `./install.sh --dry-run`. `sudo ./install.sh --remove-old` deletes them.
