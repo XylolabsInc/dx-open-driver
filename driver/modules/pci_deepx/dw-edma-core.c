@@ -435,9 +435,9 @@ static void dx_user_irq_init(struct dw_edma *dw)
 			dw->irq[0].user_irqs[i].user_idx = i; /* 0 based */
 			if (dw->user_irq_vec_table[i].handler) {
 				event_id = dw->user_irq_vec_table[i].event_id;
-				strncpy(dw->irq[0].user_irqs[event_id].name,
+				strscpy(dw->irq[0].user_irqs[event_id].name,
 					dw->user_irq_vec_table[i].name,
-					sizeof(dw->user_irq_vec_table[i].name));
+					sizeof(dw->irq[0].user_irqs[event_id].name));
 			}
 			dw->irq[0].user_irqs[i].dw = dw;
 		}

@@ -16,6 +16,12 @@
 #include <linux/dmaengine.h>
 #include <linux/version.h>
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+/* Linux 7.4 moved these exported DMAengine declarations to drivers/dma/dmaengine.h. */
+int dma_async_device_register(struct dma_device *device);
+void dma_async_device_unregister(struct dma_device *device);
+#endif
+
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(4, 6, 0))
 /*
  * The callback_result infrastructure (enum dmaengine_tx_result,
