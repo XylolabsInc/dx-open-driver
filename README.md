@@ -34,6 +34,14 @@ Linux 6.12 or newer and headers for the running kernel.
 3. `./install.sh --status` shows the kernel, the DKMS entry, the loaded modules and the device nodes.
 4. Add the [udev rule](#device-permissions) below if normal users will open the card, then read the firmware version with `dx_open_rt --info` from [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime).
 
+At boot, Linux loads `dx_dma` for the card but not `dxrt_driver`. If `/dev/dxrt*`
+is missing after a reboot, run `sudo modprobe dxrt_driver`. This line, which
+DEEPX's own package also installs, makes it load every time:
+
+```sh
+echo 'softdep dx_dma post: dxrt_driver' | sudo tee /etc/modprobe.d/dx_dma.conf
+```
+
 Enclosures: [thunderbolt-linux/README.md](thunderbolt-linux/README.md). Patches and build variables: [driver/README.md](driver/README.md).
 
 [docs/agent-quickstart.md](docs/agent-quickstart.md) has a prompt for coding agents, the host checks and the common failures.
