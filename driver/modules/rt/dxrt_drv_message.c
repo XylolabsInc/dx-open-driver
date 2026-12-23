@@ -282,7 +282,7 @@ static int dxrt_copy_resp_to_user_acc(struct dxdev* dev, dxrt_message_t *msg, dx
 }
 
 #define ACK_POLLING_THRESHOLD  (1000)
-static int dxrt_polling_ack(struct dxdev *dev, int ms)
+static int dxrt_wait_ack(struct dxdev *dev, int ms, bool interruptible)
 {
     int fail_cnt = 0, ret = 0;
     int sleep_ms = max(ms, 1);
@@ -314,7 +314,7 @@ static int dxrt_polling_ack(struct dxdev *dev, int ms)
         }
 
         /* Check for pending signals so user-space can cancel via Ctrl-C etc. */
-        if (signal_pending(current)) {
+        if (interruptible && signal_pending(current)) {
             pr_debug(MODULE_NAME "%s: interrupted by signal.\n", __func__);
             ret = -ERESTARTSYS;
             break;
@@ -329,6 +329,11 @@ static int dxrt_polling_ack(struct dxdev *dev, int ms)
     }
 
     return ret;
+}
+
+static int dxrt_polling_ack(struct dxdev *dev, int ms)
+{
+    return dxrt_wait_ack(dev, ms, true);
 }
 
 static void dxrt_msg_to_dev(struct dxdev *dev, dxrt_message_t *msg)
@@ -645,6 +650,30 @@ static void disable_queue(struct dxdev* dev, req_queue_t queue)
         break;
     }
 }
+/* The final close can run without a userspace mm and with SIGKILL pending. */
+static int dxrt_schedule_notify(struct dxdev *dev, dxrt_message_t *msg,
+                                dx_shced_data data, bool interruptible)
+{
+    void __iomem *base;
+    int ret;
+
+    if (!dev->msg)
+        return 0;
+    mutex_lock(&dev->msg_lock);
+    if (dxrt_fw_mbox_blocked(dev)) {
+        mutex_unlock(&dev->msg_lock);
+        return -EBUSY;
+    }
+    base = DXRT_MSG_DATA_ADDR(dev);
+    dxrt_msg_to_dev(dev, msg);
+    writel(data.bound, base);
+    writel(data.queue, base + sizeof(u32));
+    dx_pcie_notify_msg_to_device(dev->id);
+    ret = dxrt_wait_ack(dev, 1, interruptible);
+    mutex_unlock(&dev->msg_lock);
+    return ret;
+}
+
 /*
  * dxrt_schedule - Send scheduler datas to the dxrt device
  * @dev: The deepx device on kernel structure
@@ -666,64 +695,40 @@ static void disable_queue(struct dxdev* dev, req_queue_t queue)
  */
 static int dxrt_schedule(struct dxdev* dev, dxrt_message_t *msg, struct dxrt_file_ctx *ctx)
 {
-    int ret = 0, num = dev->id;
-    dx_shced_data data;
-    (void)ctx;
-    if (dev->type == DX_ACC) {
-        if (msg->data!=NULL) {
-            if (copy_from_user(&data.bound, (void __user*)msg->data, sizeof(npu_bound_op))) {
-                pr_debug("%d: %s: failed.\n", num, __func__);
-                return -EFAULT;
-            }
-            if (data.bound >= N_BOUND_INF_MAX) return -EINVAL;
-            pr_debug("%d: %s - %s\n", num, __func__,
-                (msg->sub_cmd == DX_SCHED_ADD) ? "ADD" : "DELETE");
+    dx_shced_data data = {};
+    int ret;
 
-            if (msg->sub_cmd == DX_SCHED_ADD) {
-                ret = add_queue_from_sched_op(dev, data.bound);
-                if (ret == 0) {
-                    ret = get_queue_from_sched_op(dev, data.bound, &data.queue);
-                } else if (ret == -EEXIST) {
-                    return 0;
-                }
-            } else if (msg->sub_cmd == DX_SCHED_DELETE) {
-                ret = get_queue_from_sched_op(dev, data.bound, &data.queue);
-                if (ret == 0) {
-                    ret = delete_matching_queue(dev, data.bound);
-                    if (ret == 0) {
-                        disable_queue(dev, data.queue);
-                    } else if (ret == -EBUSY) {
-                        return 0;
-                    }
-                }
-            } else {
-                pr_err("%s:Not matched sub_cmd(%d)\n", __func__, msg->sub_cmd);
-                ret = -EINVAL;
-            }
-            pr_debug("%d: %s: sub_cmd:%d, bound:%d, queue:%d\n", num, __func__, msg->sub_cmd, data.bound, data.queue);
-            if (ret == 0)
-                atomic_inc(&dev->sched_gen);
-            if (ret == 0) {
-                if (dev->msg) {
-                    void __iomem *data_base = DXRT_MSG_DATA_ADDR(dev);
-                    mutex_lock(&dev->msg_lock);
-                    if (dxrt_fw_mbox_blocked(dev)) {
-                        pr_warn_ratelimited(MODULE_NAME "%d: %s: FW mailbox not ready (rebooting?), sched sub_cmd %u dropped\n",
-                            num, __func__, msg->sub_cmd);
-                        mutex_unlock(&dev->msg_lock);
-                        return -EBUSY;
-                    }
-                    dxrt_msg_to_dev(dev, msg);
-                    writel(data.bound, data_base);
-                    writel(data.queue, data_base + sizeof(u32));
-                    dx_pcie_notify_msg_to_device(num);
-                    ret = dxrt_polling_ack(dev, 1);
-                    mutex_unlock(&dev->msg_lock);
-                }
-            }
-        }
+    if (dev->type != DX_ACC || !msg->data)
+        return 0;
+    if (copy_from_user(&data.bound, (void __user *)msg->data, sizeof(data.bound)))
+        return -EFAULT;
+    if ((u32)data.bound >= N_BOUND_INF_MAX)
+        return -EINVAL;
+
+    if (msg->sub_cmd == DX_SCHED_ADD) {
+        ret = add_queue_from_sched_op(dev, data.bound);
+        if (ctx && (!ret || ret == -EEXIST))
+            atomic_inc(&ctx->sched_refs[data.bound]);
+        if (ret)
+            return ret == -EEXIST ? 0 : ret;
+        ret = get_queue_from_sched_op(dev, data.bound, &data.queue);
+    } else if (msg->sub_cmd == DX_SCHED_DELETE) {
+        ret = get_queue_from_sched_op(dev, data.bound, &data.queue);
+        if (ret)
+            return ret;
+        ret = delete_matching_queue(dev, data.bound);
+        if (ctx && (!ret || ret == -EBUSY))
+            atomic_dec_if_positive(&ctx->sched_refs[data.bound]);
+        if (ret)
+            return ret == -EBUSY ? 0 : ret;
+        disable_queue(dev, data.queue);
+    } else {
+        return -EINVAL;
     }
-    return ret;
+    if (ret)
+        return ret;
+    atomic_inc(&dev->sched_gen);
+    return dxrt_schedule_notify(dev, msg, data, true);
 }
 
 /*

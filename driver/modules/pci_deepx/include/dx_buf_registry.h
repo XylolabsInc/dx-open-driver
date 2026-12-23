@@ -73,6 +73,7 @@ int dx_buf_registry_acquire(int dev_id, const void __user *va, size_t len,
 int dx_buf_borrow_owned(int id, u64 va, size_t len, bool write, void *owner,
                         struct sg_table *table, struct dx_reg_buf **out);
 
+void dx_buf_quarantine(struct dx_reg_buf *reg);
 void dx_buf_registry_release(struct dx_reg_buf *reg);
 
 #endif /* DX_BUF_REGISTRY_H */

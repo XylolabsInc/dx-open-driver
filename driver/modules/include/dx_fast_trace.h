@@ -38,6 +38,8 @@ enum {
 	DX_FT_BAR_NS,
 	DX_FT_OPTS,
 	DX_FT_POLLS,
+	DX_FT_H2D_BLOCKS,	/* zero for dmaengine */
+	DX_FT_D2H_BLOCKS,
 	DX_FT_SLOTS = 40,
 };
 

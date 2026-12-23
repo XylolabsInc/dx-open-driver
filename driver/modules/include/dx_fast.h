@@ -9,7 +9,14 @@
 #define DX_FAST_VERSION 3U
 #define DX_FAST_OPS 32U
 #define DX_FAST_PLANS 1024U
-#define DX_FAST_MAP (1U << 20)
+#define DX_FAST_MAP (1U << 22)
+#define DX_FAST_EXT_VERSION 4U
+#define DX_FAST_ASYNC 1U
+#define DX_FAST_SG 2U
+#define DX_FAST_CHAIN 4U
+#define DX_FAST_SG_BYTES (1U << 25)
+#define DX_FAST_SG_BLOCKS 1024U
+#define DX_FAST_CHAIN_MAX 8U
 #define DX_FAST_SPIN 2000U
 #define DX_FAST_SKIP_IN 1U
 #define DX_FAST_SKIP_OUT 2U
@@ -40,5 +47,21 @@ struct dx_fast_plan {
  */
 #define DXRT_IOCTL_EXEC_SYNC _IO('D', 0x42)
 #define DXRT_IOCTL_EXEC_BATCH _IO('D', 0x43)
+
+/* ABI 4 extensions. ABI 3 clients compare FAST_CAPS.version for equality. */
+struct dx_fast_caps_v2 {
+	__u32 version, features, max_mapping, max_sg_bytes, max_sg_blocks, max_chain;
+};
+
+struct dx_fast_chain {
+	__u32 count, slots[DX_FAST_CHAIN_MAX];
+};
+
+#define DXRT_IOCTL_FAST_CAPS_V2 _IOR('D', 0x44, struct dx_fast_caps_v2)
+/* One outstanding slot (single or batch) per file. */
+#define DXRT_IOCTL_EXEC_SUBMIT _IO('D', 0x45)
+#define DXRT_IOCTL_EXEC_WAIT _IO('D', 0x46)
+/* Synchronous. One result per single-graph plan, in chain order. */
+#define DXRT_IOCTL_EXEC_CHAIN _IOW('D', 0x47, struct dx_fast_chain)
 
 #endif

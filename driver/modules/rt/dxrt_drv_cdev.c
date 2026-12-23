@@ -158,12 +158,20 @@ static int dxrt_dev_release(struct inode *i, struct file *f)
         struct dw_edma *dw __free(dx_pcie_io) =
             dx_pcie_io_begin(num, ctx->binding);
 
+        bool fast = ctx->fast != NULL;
+
+        /* Reap before unregister and keep exclusive ownership through deinit. */
+        if (fast)
+            dxrt_fast_release(ctx, !!dw);
         /* Once detached, remove owns the remaining mappings and channels. */
         if (dw) {
             dx_sgdma_unregister_owner(ctx);
             dx_sgdma_deinit(num);
         }
-        dxrt_fast_release(ctx);
+        if (fast)
+            atomic_set(&dx->open_files, 0);
+        else
+            atomic_dec(&dx->open_files);
         dx_pcie_put(ctx->binding);
     }
 
@@ -203,6 +211,12 @@ static int dxrt_dev_flush(struct file *f, fl_owner_t id)
         if (!dw)
             return 0;
         dxrt_wakeup_waiters(dx, ctx);
+        /* A VMA can keep the file alive after the owner closes its fd. */
+        if (down_write_trylock(&ctx->fast_gate)) {
+            if (dxrt_fast_busy(ctx))
+                dxrt_fast_flush(ctx);
+            up_write(&ctx->fast_gate);
+        }
     } else {
         dxrt_wakeup_waiters(dx, ctx);
     }
@@ -343,12 +357,25 @@ static long dxrt_dev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
     struct dxdev *dx = ctx ? ctx->dx : NULL;
     dxrt_message_t msg;
 
-    if (!dx || (ctx->binding && dx_pcie_detached(ctx->binding)))
+    if (!dx)
         return -ENODEV;
-    pr_debug( "%s: ioctl() cmd %d\n", f->f_path.dentry->d_iname, cmd);    
-    if (ctx->binding && (cmd == DXRT_IOCTL_FAST_CAPS || cmd == DXRT_IOCTL_FAST_PLAN ||
-                         cmd == DXRT_IOCTL_EXEC_SYNC || cmd == DXRT_IOCTL_EXEC_BATCH))
-        return dxrt_fast_ioctl(ctx, cmd, arg);
+    if (ctx->binding) {
+        switch (cmd) {
+        case DXRT_IOCTL_FAST_CAPS:
+        case DXRT_IOCTL_FAST_CAPS_V2:
+        case DXRT_IOCTL_FAST_PLAN:
+        case DXRT_IOCTL_EXEC_SYNC:
+        case DXRT_IOCTL_EXEC_BATCH:
+        case DXRT_IOCTL_EXEC_SUBMIT:
+        case DXRT_IOCTL_EXEC_WAIT:
+        case DXRT_IOCTL_EXEC_CHAIN:
+            /* dxrt_fast_ioctl takes the live binding and checks readiness. */
+            return dxrt_fast_ioctl(ctx, cmd, arg);
+        }
+        if (dx_pcie_detached(ctx->binding))
+            return -ENODEV;
+    }
+    pr_debug("%s: ioctl() cmd %d\n", f->f_path.dentry->d_iname, cmd);
     if (_IOC_TYPE(cmd) != DXRT_IOCTL_MAGIC || \
         _IOC_NR(cmd) >= DXRT_IOCTL_MAX)
     {
@@ -378,8 +405,8 @@ static long dxrt_dev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
                 }
                 if (!down_read_trylock(&ctx->fast_gate))
                     return -EBUSY;
-                if (ctx->fast && !(msg.cmd == DXRT_CMD_SCHEDULE &&
-                                    msg.sub_cmd == DX_SCHED_DELETE))
+                if (ctx->fast && (dxrt_fast_busy(ctx) ||
+                    msg.cmd != DXRT_CMD_SCHEDULE || msg.sub_cmd != DX_SCHED_DELETE))
                     rc = -EBUSY;
                 else {
                     if (ctx->binding && !ctx->fast && dx_pcie_test_and_clear_init_completed(dx->id))

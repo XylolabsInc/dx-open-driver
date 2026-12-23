@@ -128,7 +128,7 @@ static struct dx_reg_buf *dx_reg_find(struct mm_struct *mm, int dev_id,
 	struct dx_reg_buf *reg;
 
 	list_for_each_entry(reg, &dx_reg_list, node) {
-		if (reg->mm == mm && reg->dev_id == dev_id &&
+		if (reg->owner && reg->mm == mm && reg->dev_id == dev_id &&
 		    reg->va == va && reg->write == write)
 			return reg;
 	}
@@ -477,6 +477,18 @@ int dx_buf_registry_acquire(int dev_id, const void __user *va, size_t len,
 err:
 	dx_buf_registry_release(reg);
 	return rv;
+}
+
+/* A failed stop leaves the DMA mapping and memlock charge alive until
+ * device teardown has quiesced the engine. Hide the registration from
+ * lookups and owner purge, even if a later file reuses the owner address.
+ */
+void dx_buf_quarantine(struct dx_reg_buf *reg)
+{
+	spin_lock(&dx_reg_lock);
+	reg->owner = NULL;
+	atomic_dec(&reg->inflight);
+	spin_unlock(&dx_reg_lock);
 }
 
 /* Lock-free: the caller owns an in-flight count, so the entry cannot go away. */

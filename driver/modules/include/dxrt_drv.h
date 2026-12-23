@@ -620,6 +620,8 @@ struct dxrt_driver {
 struct dxrt_file_ctx {
     struct rw_semaphore fast_gate;
     struct dx_fast_state *fast;
+    /* SCHEDULE references to drop if a fast owner exits without DELETE. */
+    atomic_t sched_refs[N_BOUND_INF_MAX];
     dxrt_device_info_t fast_info;
     struct dw_edma *binding;
     struct dxdev *dx;
@@ -635,7 +637,9 @@ int dxrt_is_request_list_empty(dxrt_request_list_t *requests, spinlock_t *lock);
 int message_handler_general(struct dxdev *dx, dxrt_message_t *msg, struct dxrt_file_ctx *ctx);
 void dxrt_device_init(struct dxdev* dev);
 void dxrt_device_init_early(struct dxdev *dev);
-void dxrt_fast_release(struct dxrt_file_ctx *ctx);
+bool dxrt_fast_busy(struct dxrt_file_ctx *ctx);
+void dxrt_fast_flush(struct dxrt_file_ctx *ctx);
+void dxrt_fast_release(struct dxrt_file_ctx *ctx, bool live);
 int dxrt_fast_mmap(struct dxrt_file_ctx *ctx, struct vm_area_struct *vma);
 long dxrt_fast_ioctl(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned long arg);
 void dxrt_bind_pcie_resources(struct dxdev *dev, bool clear_queues);

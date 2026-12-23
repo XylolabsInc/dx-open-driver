@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
+#include <linux/sched/signal.h>
 #include "dx_fast_trace.h"
 
 struct dx_fast_trace dx_fast_tr[DX_FT_DEVS];
@@ -16,12 +17,19 @@ MODULE_PARM_DESC(fast_dma_fault, "Test only: abort the next polled DMA block (1)
 /* The RT file owns this window. File-backed VMAs retain the file reference.
  * Never rediscover a device by minor when dropping a detached window.
  */
+struct dx_fast_block {
+	dma_addr_t host;
+	u32 len;
+};
+
 struct dx_fast_window {
 	struct device *dev;
 	void *cpu;
 	dma_addr_t dma;
 	size_t bytes;
 	struct scatterlist sg;
+	/* Scratch space under fast_gate, never mapped to userspace. */
+	struct dx_fast_block blocks[DX_FAST_SG_BLOCKS];
 };
 
 void dx_fast_window_free(struct dx_fast_window *w)
@@ -31,7 +39,7 @@ void dx_fast_window_free(struct dx_fast_window *w)
 	if (w->cpu)
 		dma_free_coherent(w->dev, w->bytes, w->cpu, w->dma);
 	put_device(w->dev);
-	kfree(w);
+	kvfree(w);
 }
 EXPORT_SYMBOL_GPL(dx_fast_window_free);
 
@@ -48,7 +56,7 @@ struct dx_fast_window *dx_fast_window_map(struct dw_edma *dw,
 	if (vma->vm_pgoff || !size || size > DX_FAST_MAP ||
 	    !(vma->vm_flags & VM_SHARED) || (vma->vm_flags & VM_EXEC))
 		return ERR_PTR(-EINVAL);
-	w = kzalloc(sizeof(*w), GFP_KERNEL);
+	w = kvzalloc(sizeof(*w), GFP_KERNEL);
 	if (!w)
 		return ERR_PTR(-ENOMEM);
 	w->dev = get_device(dev);
@@ -113,15 +121,24 @@ int dx_fast_transfer(struct dw_edma *dw, struct dx_fast_window *w, void *owner,
 EXPORT_SYMBOL_GPL(dx_fast_transfer);
 
 /*
- * Polled transfer on the coherent window (fast_opt bit 2). Bypasses
+ * Polled transfer on channel zero (fast_opt bit 2). Bypasses
  * dmaengine: no descriptor allocation, no completion MSI, no ISR status
  * reads and no tasklet. The run lock and channel ownership of
  * dw_edma_run() exclude dmaengine users of the same channel until
  * dx_fast_pdma_wait() returns; a busy, failed or unidle channel is
  * refused with -EAGAIN and the caller falls back to dmaengine.
  */
-int dx_fast_pdma_start(struct dw_edma *dw, struct dx_fast_window *w, u64 ep,
-		       size_t offset, u32 len, bool write, struct dx_fast_xfer *x)
+static void dx_fast_ring(struct dx_fast_xfer *x, dma_addr_t host, u32 len)
+{
+	if (x->write)
+		dw_edma_v0_core_fast_start(x->chan, host, x->ep, len);
+	else
+		dw_edma_v0_core_fast_start(x->chan, x->ep, host, len);
+	x->ep += len;
+}
+
+static int dx_fast_start(struct dw_edma *dw, struct dx_fast_window *w,
+			 u64 ep, dma_addr_t host, u32 len, bool write, struct dx_fast_xfer *x)
 {
 	struct dma_chan *dchan = write ? dw->rd_dma_chan[0] : dw->wr_dma_chan[0];
 	int run = write ? 0 : 1;
@@ -130,14 +147,11 @@ int dx_fast_pdma_start(struct dw_edma *dw, struct dx_fast_window *w, u64 ep,
 	unsigned long flags, vflags;
 	bool busy;
 	u32 cs;
-	u64 host;
 
 	x->active = false;
 	if (!dx_pcie_ready(dw) || !dchan || !dchan->device ||
 	    dchan->device->dev != w->dev || !len)
 		return -ENODEV;
-	if (offset < PAGE_SIZE || offset > w->bytes || len > w->bytes - offset)
-		return -ERANGE;
 	chan = dchan2dw_edma_chan(dchan);
 	if (chan->dir == EDMA_DIR_READ ? chan->id >= EDMA_MAX_RD_CH : chan->id >= EDMA_MAX_WR_CH)
 		return -EINVAL;
@@ -164,7 +178,7 @@ int dx_fast_pdma_start(struct dw_edma *dw, struct dx_fast_window *w, u64 ep,
 		dw_edma_run_unlock(dw->idx, run);
 		return -EAGAIN;
 	}
-	host = w->dma + offset;
+	x->ep = ep;
 	x->chan = chan;
 	x->lock = lock;
 	x->run = run;
@@ -173,15 +187,109 @@ int dx_fast_pdma_start(struct dw_edma *dw, struct dx_fast_window *w, u64 ep,
 	x->active = true;
 	WRITE_ONCE(chan->fast_polling, true);
 	dx_ft_xfer(dw->idx, write, DX_FT_PREP);
+	if (x->reg) {
+		enum dma_data_direction dir = write ? DMA_TO_DEVICE : DMA_FROM_DEVICE;
+
+		dma_sync_sg_for_device(w->dev, x->sgl, x->orig_nents, dir);
+		/* A streaming sync may walk thousands of pages. Do not ring
+		 * a doorbell across a reset or unplug during that interval.
+		 */
+		if (atomic_read(&dw->recovery_epoch) != x->epoch ||
+		    READ_ONCE(chan->hw_err) || !dx_pcie_ready(dw)) {
+			dma_sync_sg_for_cpu(w->dev, x->sgl, x->orig_nents, dir);
+			WRITE_ONCE(chan->fast_dirty, true);
+			WRITE_ONCE(chan->fast_polling, false);
+			x->active = false;
+			dx_dma_release_chan_ownership(lock, &flags);
+			dw_edma_run_unlock(dw->idx, run);
+			return -EIO;
+		}
+	}
 	dma_wmb();
+	dx_ft_set(dw->idx, write ? DX_FT_H2D_BLOCKS : DX_FT_D2H_BLOCKS, x->remaining + 1);
 	dx_ft_xfer(dw->idx, write, DX_FT_BELL);
-	if (write)	/* eDMA READ channel: host memory to device DRAM */
-		dw_edma_v0_core_fast_start(chan, host, ep, len);
-	else		/* eDMA WRITE channel: device DRAM to host memory */
-		dw_edma_v0_core_fast_start(chan, ep, host, len);
+	dx_fast_ring(x, host, len);
 	return 0;
 }
+
+int dx_fast_pdma_start(struct dw_edma *dw, struct dx_fast_window *w, u64 ep,
+		       size_t offset, u32 len, bool write, struct dx_fast_xfer *x)
+{
+	if (offset < PAGE_SIZE || offset > w->bytes || len > w->bytes - offset)
+		return -ERANGE;
+	*x = (struct dx_fast_xfer) {};
+	return dx_fast_start(dw, w, ep, w->dma + offset, len, write, x);
+}
 EXPORT_SYMBOL_GPL(dx_fast_pdma_start);
+
+static int dx_fast_progress(struct dw_edma *dw, struct dx_fast_xfer *x,
+			    u32 spin_us, bool leave_last);
+
+/* Preflight the entire mapped list before issuing the first doorbell.
+ * Direct mappings can have one entry per page. Join adjacent DMA addresses
+ * within the device limits, leaving the original streaming mapping intact.
+ * Only this setup phase can request dmaengine fallback.
+ */
+int dx_fast_pdma_sg(struct dw_edma *dw, struct dx_fast_window *w, void *owner,
+		    u64 ep, u64 va, u32 len, bool write, struct dx_fast_xfer *x)
+{
+	const u64 boundary = dma_get_seg_boundary(w->dev);
+	const u32 max_seg = dma_get_max_seg_size(w->dev);
+	struct dx_fast_block *block = NULL;
+	struct sg_table table;
+	struct scatterlist *sg;
+	u32 i, n = 0, left = len;
+	int ret;
+
+	*x = (struct dx_fast_xfer) {};
+	if (len > DX_FAST_SG_BYTES)
+		return -EAGAIN;
+	ret = dx_buf_borrow_owned(dw->idx, va, len, write, owner, &table, &x->reg);
+	if (ret)
+		return ret;
+	ret = -EIO;
+	for_each_sg(table.sgl, sg, table.nents, i) {
+		dma_addr_t addr = sg_dma_address(sg);
+		u32 bytes = sg_dma_len(sg);
+
+		if (!bytes || bytes > left || addr > U64_MAX - bytes)
+			goto put;
+		left -= bytes;
+		if (block && block->host + block->len == addr &&
+		    block->len + bytes <= max_seg &&
+		    !((block->host ^ (addr + bytes - 1)) & ~boundary)) {
+			block->len += bytes;
+			continue;
+		}
+		if (n == DX_FAST_SG_BLOCKS) {
+			ret = -EAGAIN;
+			goto put;
+		}
+		block = &w->blocks[n++];
+		block->host = addr;
+		block->len = bytes;
+	}
+	if (left || !n)
+		goto put;
+	x->sgl = table.sgl;
+	x->orig_nents = table.orig_nents;
+	x->remaining = n - 1;
+	x->next = w->blocks + 1;
+	ret = dx_fast_start(dw, w, ep, w->blocks[0].host, w->blocks[0].len, write, x);
+	if (!ret) {
+		/* Only overlap the final block with the firmware queue lock.
+		 * No queue lock across a fragmented multi-megabyte copy.
+		 */
+		if (write && x->remaining)
+			return dx_fast_progress(dw, x, 0, true);
+		return 0;
+	}
+put:
+	dx_buf_registry_release(x->reg);
+	x->reg = NULL;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(dx_fast_pdma_sg);
 
 /*
  * Ownership is released only once the block can no longer write host
@@ -189,12 +297,13 @@ EXPORT_SYMBOL_GPL(dx_fast_pdma_start);
  * recovery (epoch change, hw_err, dead link). If the channel cannot be
  * stopped, x->unsafe tells the caller to keep the window allocated.
  */
-int dx_fast_pdma_wait(struct dw_edma *dw, struct dx_fast_xfer *x, u32 spin_us)
+static int dx_fast_progress(struct dw_edma *dw, struct dx_fast_xfer *x,
+			    u32 spin_us, bool leave_last)
 {
 	struct dw_edma_chan *chan = x->chan;
 	u64 start = ktime_get_ns(), now;
 	u64 spin_end = start + (u64)max(spin_us, 100U) * NSEC_PER_USEC;
-	u64 deadline = start + 500ULL * NSEC_PER_MSEC;
+	u64 deadline = x->deadline ? x->deadline : start + 500ULL * NSEC_PER_MSEC;
 	unsigned long flags;
 	u32 polls = 0;
 	int ret;
@@ -217,6 +326,34 @@ int dx_fast_pdma_wait(struct dw_edma *dw, struct dx_fast_xfer *x, u32 spin_us)
 		}
 		polls++;
 		ret = dw_edma_v0_core_fast_poll(chan);
+		if (ret == 1 && x->remaining) {
+			struct dx_fast_block *block = x->next++;
+
+			/* One deadline for the whole list. Never replay a prefix. */
+			dw_edma_v0_core_fast_clear(chan);
+			now = ktime_get_ns();
+			if (now >= deadline || fatal_signal_pending(current)) {
+				ret = now >= deadline ? -ETIMEDOUT : -EINTR;
+				break;
+			}
+			if (need_resched())
+				cond_resched();
+			if (atomic_read(&dw->recovery_epoch) != x->epoch ||
+			    READ_ONCE(chan->hw_err) || !dx_pcie_ready(dw)) {
+				ret = -ECANCELED;
+				break;
+			}
+			x->remaining--;
+			dx_fast_ring(x, block->host, block->len);
+			if (leave_last && !x->remaining) {
+				if (dx_ft_on(dw->idx))
+					dx_fast_tr[dw->idx].t[DX_FT_POLLS] += polls;
+				x->deadline = deadline;
+				return 0;
+			}
+			spin_end = now + 100 * NSEC_PER_USEC;
+			continue;
+		}
 		if (ret)
 			break;
 		now = ktime_get_ns();
@@ -237,7 +374,10 @@ failed:
 		dw_edma_v0_core_fast_clear(chan);
 		ret = 0;
 	} else {
-		if (ret == -ETIMEDOUT || ret == -EIO) {
+		if (ret == -ENODEV || ret == -ECANCELED) {
+			/* Link teardown may still be stopping bus mastering. */
+			x->unsafe = true;
+		} else if (ret == -ETIMEDOUT || ret == -EIO) {
 			/* Still ours: stop it before anyone reuses the window. */
 			bool idle = dw_edma_v0_core_fast_abort(chan);
 
@@ -258,11 +398,27 @@ failed:
 			ret = -EIO;
 	}
 	dma_rmb();
+	if (x->reg) {
+		if (x->unsafe) {
+			dx_buf_quarantine(x->reg);
+			x->unsafe = false; /* the coherent window was never targeted */
+		} else {
+			dma_sync_sg_for_cpu(chan->chip->dev, x->sgl, x->orig_nents,
+					    x->write ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
+			dx_buf_registry_release(x->reg);
+		}
+		x->reg = NULL;
+	}
 	WRITE_ONCE(chan->fast_polling, false);
 	x->active = false;
 	dx_dma_release_chan_ownership(x->lock, &flags);
 	dw_edma_run_unlock(dw->idx, x->run);
 	dx_ft_xfer(dw->idx, x->write, DX_FT_XEXIT);
 	return ret;
+}
+
+int dx_fast_pdma_wait(struct dw_edma *dw, struct dx_fast_xfer *x, u32 spin_us)
+{
+	return dx_fast_progress(dw, x, spin_us, false);
 }
 EXPORT_SYMBOL_GPL(dx_fast_pdma_wait);

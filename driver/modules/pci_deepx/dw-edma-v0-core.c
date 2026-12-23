@@ -1893,6 +1893,9 @@ bool dw_edma_v0_core_fast_abort(struct dw_edma_chan *chan)
 	if (cs == 1 || left) {
 		SET_RW_32(dw, chan->dir, doorbell, EDMA_V0_DOORBELL_STOP |
 			  FIELD_PREP(EDMA_V0_DOORBELL_CH_MASK, chan->id));
+		/* Flush STOP even when the first read preceded doorbell consumption. */
+		if (dw_edma_v0_core_ch_status_checked(chan, &cs))
+			return false;
 		for (i = 0; i < 1000 && cs == 1; i++) {
 			udelay(1);
 			if (dw_edma_v0_core_ch_status_checked(chan, &cs))

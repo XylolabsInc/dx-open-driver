@@ -719,9 +719,9 @@ Return value:
 #define EP_IRQ_NORMAL_QUE2_UNLOCK_OFFSET	(0x34)
 #define EP_IRQ_HIGH_LOCK_OFFSET				(0x38)
 #define EP_IRQ_HIGH_UNLOCK_OFFSET			(0x3C)
-int dx_pcie_notify_req_to_device(u32 dev_id, u32 queue, u8 lock)
+/* Fast callers already hold a live reference to this exact binding. */
+int dx_fast_notify(struct dw_edma *dw, u32 queue, u8 lock)
 {
-	struct dw_edma *dw = dx_dev_list_get(dev_id);
 	struct dx_pcie_msg *dx_msg;
 	int ret = 0;
 
@@ -763,6 +763,12 @@ int dx_pcie_notify_req_to_device(u32 dev_id, u32 queue, u8 lock)
 		ret = -1;
 	}
 	return ret;
+}
+EXPORT_SYMBOL_GPL(dx_fast_notify);
+
+int dx_pcie_notify_req_to_device(u32 dev_id, u32 queue, u8 lock)
+{
+	return dx_fast_notify(dx_dev_list_get(dev_id), queue, lock);
 }
 EXPORT_SYMBOL_GPL(dx_pcie_notify_req_to_device);
 
