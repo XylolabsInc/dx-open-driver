@@ -7,7 +7,7 @@ set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 kernel=$(uname -r)
 name=dxm1-open
-version=3.2.3
+version=3.3.0
 usr_src=${DXM1_USR_SRC:-/usr/src}  # changed by tests/install-plan.sh only
 src=$usr_src/$name-$version
 remove_old=${DXM1_REMOVE_OLD:-0}  # set by install.sh --thunderbolt --remove-old

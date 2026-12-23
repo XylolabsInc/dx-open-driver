@@ -85,6 +85,24 @@ static void probe_publish(struct dw_edma *dw)
                          "dx_pcie_get_request_queue", "dx_notify_addr", "dx_fast_notify")
     yield from functions(rt / "dxrt_drv_cdev.c", "dxrt_dev_open")
 
+    rt_message = rt / "dxrt_drv_message.c"
+    recovery = rt / "dxrt_drv_recovery.c"
+    fast = rt / "dxrt_fast.inc"
+    yield section(rt_message.read_text(), "enum {\n    DXRT_QUEUE_PROTO_V1",
+                  "u32 dxrt_queue_proto_current")
+    yield from functions(rt_message, "dxrt_queue_proto_current", "dxrt_fw_offers_queue_v2",
+                         "dxrt_queue_proto", "dxrt_npu_run_requset_acc")
+    yield from functions(fast, "fast_require_v1", "dxrt_fast_ioctl")
+    # Keep the mmap admission checks and omit VM/DMA allocation.
+    mmap = next(functions(fast, "dxrt_fast_mmap"))
+    yield section(mmap, "#line", "\t/* mmap holds") + "\t(void)s;\n\t(void)cpu;\n\treturn 0;\n}\n"
+
+    yield from functions(recovery, "dxrt_watch_late_ready", "dxrt_recovery_state_deinit",
+                         "dxrt_link_event_notify")
+    yield section(rt_message.read_text(), "#define DXRT_FW_CMD_ACK_WINDOW_MS",
+                  "static int dxrt_wait_fw_reboot_complete")
+    yield from functions(rt_message, "dxrt_wait_fw_reboot_complete", "dxrt_recovery_device")
+
 
 def check_removed_kernel_calls(modules):
     """Linux 7.3 has no strncpy, so a module that calls it does not build there."""

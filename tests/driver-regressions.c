@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+typedef unsigned int uint; /* the kernel has it, macOS headers may not */
+
 /* Deterministic kernel stubs. The tests drive wakeups and deferred work. */
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -51,6 +53,10 @@ typedef int wait_queue_head_t;
 #define DX_EVENT_QUEUE_SIZE 2
 #define DXRT_MOD_VERSION_NUMBER 1
 #define DXRT_RUNTIME_VERSION_SUFFIX "stub"
+#define DX_DLMSG_READY_RTOS_BOOTED BIT(0)
+#define DX_DLMSG_READY_MAILBOX_READY BIT(3)
+#define DX_DLMSG_READY_QUEUE_V2 BIT(4)
+#define DX_NORMAL_QUEUE_MAX 2
 #define __user
 #define __free(name) __attribute__((cleanup(end_io)))
 
@@ -73,9 +79,12 @@ enum { ERR_NONE, NTFY_NONE };
 #define smp_mb() ((void)0)
 #define smp_mb__after_atomic() ((void)0)
 #define EXPORT_SYMBOL_GPL(name)
+#define module_param_named(name, value, type, mode)
+#define MODULE_PARM_DESC(name, description)
 #define atomic_read(p) (*(p))
 #define atomic_set(p, value) (*(p) = (value))
 #define atomic_inc(p) (++*(p))
+#define atomic_inc_return(p) atomic_inc(p)
 #define atomic_dec(p) (--*(p))
 #define atomic_long_inc_return(p) (++*(p))
 #define atomic64_read(p) (*(p))
@@ -120,6 +129,10 @@ struct pci_dev {
 struct kref { int count; };
 struct completion { bool done; };
 struct mutex { bool locked; };
+struct delayed_work {
+    bool pending, disabled;
+    void (*finish_running)(struct delayed_work *);
+};
 struct dma_chan { struct dw_edma_chan *channel; };
 struct virt_dma_chan { int lock; };
 struct dw_edma_chan {
@@ -169,7 +182,7 @@ struct dw_edma {
     bool restore_d3cold, published, shutting_down, resume_handshake;
     int dev_state, link_state, recovery_epoch, io_users, idx, dx_ver;
     int background_recovery_paused, link_health_enabled, ref_count;
-    int health_work, recovery_work;
+    struct delayed_work health_work, recovery_work;
     long fast_qs_started;
     struct completion io_drained;
     struct mutex wr_lock;
@@ -190,8 +203,12 @@ struct dw_edma_pcie_data {
     int user_reg_cnt, wr_ch_cnt, rd_ch_cnt;
 };
 
-typedef struct { u32 enable; } dxrt_queue_t;
-typedef struct { void *data; } dxrt_message_t;
+typedef struct { u32 enable; struct mutex *host_lock; } dxrt_queue_t;
+typedef struct { void *data; size_t size; } dxrt_message_t;
+typedef struct { u32 req_id; } dxrt_request_acc_t;
+typedef struct { u32 ready_flags; } dx_download_msg;
+typedef struct { u32 payload; } dxrt_device_message_t;
+struct vm_area_struct;
 struct inode { int minor; int *i_cdev; };
 struct file { struct inode *f_inode; void *private_data; };
 struct dxrt_file_ctx {
@@ -204,7 +221,13 @@ struct dxdev {
     struct { int req_id; } response;
     struct { int irq_event; } *npu;
     int id, type, dev_state, recovering, last_recovery_reason, recovery_epoch;
-    int response_pending[MAX_PCIE_CH_NUM + 1], recovery_ready_work;
+    int response_pending[MAX_PCIE_CH_NUM + 1], late_ready_epoch;
+    struct delayed_work recovery_ready_work, late_ready_work;
+    bool late_need_drop;
+    unsigned long late_ready_deadline;
+    dx_download_msg *dl;
+    dxrt_device_message_t *msg;
+    struct mutex msg_lock;
     struct mutex recovery_mutex, request_queue_mutex, request_queue1_mutex;
     struct mutex request_queue2_mutex, request_high_queue_mutex;
     dxrt_queue_t *request_queue, *request_queue1, *request_queue2, *request_high_queue;
@@ -217,6 +240,7 @@ static struct dw_edma_info *waiter;
 static int identity_frees, down_events, up_events, engine_stops, dma_removes;
 static int registry_purges, health_delay;
 static unsigned long jiffies;
+static void (*after_sleep)(void);
 static unsigned int writes, mapped_bars;
 static int failed_bar = -1;
 
@@ -364,13 +388,58 @@ static void dx_pcie_notify_link_event(int id, int event)
 }
 static void flush_workqueue(void *wq) {}
 #define system_freezable_power_efficient_wq NULL
-#define cancel_delayed_work_sync(work) ((void)(work))
 #define cancel_work_sync(work) ((void)(work))
-#define queue_delayed_work(wq, work, delay) (health_delay = (delay))
+static bool cancel_delayed_work(struct delayed_work *work)
+{
+    bool pending = work->pending;
+
+    work->pending = false;
+    return pending;
+}
+
+static bool cancel_delayed_work_sync(struct delayed_work *work)
+{
+    bool pending = cancel_delayed_work(work);
+
+    if (work->finish_running) {
+        work->finish_running(work);
+        work->finish_running = NULL;
+    }
+    return pending;
+}
+
+static void disable_delayed_work_sync(struct delayed_work *work)
+{
+    work->disabled = true;
+    cancel_delayed_work_sync(work);
+}
+
+static bool queue_delayed_work(void *wq, struct delayed_work *work, unsigned long delay)
+{
+    assert(wq == system_freezable_power_efficient_wq);
+    if (work->disabled || work->pending)
+        return false;
+    health_delay = delay;
+    work->pending = true;
+    return true;
+}
+
+static void mod_delayed_work(void *wq, struct delayed_work *work, unsigned long delay)
+{
+    cancel_delayed_work(work);
+    queue_delayed_work(wq, work, delay);
+}
+
 #define msecs_to_jiffies(ms) ((unsigned long)(ms))
 #define time_before(a, b) ((a) < (b))
+#define time_after(a, b) ((a) > (b))
 #define time_after_eq(a, b) ((a) >= (b))
-static void msleep(unsigned int ms) { jiffies += ms; }
+static void msleep(unsigned int ms)
+{
+    jiffies += ms;
+    if (after_sleep)
+        after_sleep();
+}
 static u64 ktime_get_ns(void) { return jiffies++; }
 #define fatal_signal_pending(task) false
 #define need_resched() false
@@ -410,6 +479,92 @@ static struct dw_edma_chan *dchan2dw_edma_chan(struct dma_chan *chan) { return c
 static unsigned int timeout = 500;
 
 static void writel(u32 value, void *addr) { *(u32 *)addr = value; writes++; }
+
+static unsigned int v1_enqueues, v2_enqueues, queue_acks, lock_doorbells, request_doorbells;
+static unsigned int mailbox_reads;
+static unsigned int dxrt_fw_reboot_ready_timeout_ms = 30000;
+static unsigned int dxrt_late_ready_window_ms = 120000;
+
+static u32 cmpxchg(u32 *value, u32 expected, u32 desired)
+{
+    u32 before = *value;
+
+    if (before == expected)
+        *value = desired;
+    return before;
+}
+
+static bool dx_dlmsg_rtos_up(dx_download_msg *dl)
+{
+    return dl && (dl->ready_flags & DX_DLMSG_READY_RTOS_BOOTED);
+}
+
+static u32 dx_dlmsg_ready_flags(dx_download_msg *dl) { return dl->ready_flags; }
+static bool dxrt_is_queue_full(dxrt_queue_t *queue) { return false; }
+static int dxrt_lock_queue(dxrt_queue_t *queue) { return 1; }
+static int dxrt_lock_check(dxrt_queue_t *queue) { return 1; }
+static void dxrt_unlock_queue(dxrt_queue_t *queue) {}
+static int dxrt_enqueue(dxrt_queue_t *queue, dxrt_request_acc_t *req)
+{
+    assert(queue->host_lock->locked);
+    v1_enqueues++;
+    return 0;
+}
+
+static int dxrt_enqueue_v2(dxrt_queue_t *queue, dxrt_request_acc_t *req)
+{
+    assert(queue->host_lock->locked);
+    v2_enqueues++;
+    return 0;
+}
+
+static int dxrt_enqueue_irq_done(dxrt_queue_t *queue) { queue_acks++; return 0; }
+static int dx_pcie_notify_req_to_device(int id, int queue, int lock)
+{
+    if (lock)
+        lock_doorbells++;
+    else
+        request_doorbells++;
+    return 0;
+}
+
+static bool down_write_trylock(int *lock)
+{
+    if (*lock)
+        return false;
+    *lock = 1;
+    return true;
+}
+
+static void up_write(int *lock) { *lock = 0; }
+static long fast_command(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned long arg)
+{
+    assert(ctx->fast_gate);
+    return 0;
+}
+
+static bool dx_dlmsg_mailbox_ready(dx_download_msg *dl)
+{
+    mailbox_reads++;
+    return dl->ready_flags & DX_DLMSG_READY_MAILBOX_READY;
+}
+
+#define DXRT_MSG_DATA_ADDR(dev) ((dev)->msg)
+static int dxrt_copy_from_user_io(int id, void *dst, void *src, size_t size) { return 0; }
+static void dxrt_msg_to_dev(struct dxdev *dev, dxrt_message_t *msg) { assert(dev->msg_lock.locked); }
+static void dx_pcie_notify_msg_to_device(int id) {}
+static void dx_pcie_set_init_completed(int id) {}
+static void dx_pcie_clear_response_queue(int id) {}
+static void dx_pcie_clear_event_response(int id) {}
+static void dxrt_clear_all_pending(struct dxdev *dev) {}
+static void clear_queue_list(struct dxdev *dev) {}
+static void emit_recovery_event(struct dxdev *dev, int event, u32 reason) {}
+static int dx_pcie_reset_dma_channels(int id) { return 0; }
+static void dxrt_enable_queue(dxrt_queue_t *queue) { queue->enable = 1; }
+static void dxrt_disable_queue(dxrt_queue_t *queue) { queue->enable = 0; }
+static void dx_dlmsg_log_state(dx_download_msg *dl, int id, const char *tag) {}
+static void flush_delayed_work(struct delayed_work *work) { assert(!"unexpected readiness flush"); }
+
 #include "driver-under-test.h"
 
 static void end_io(struct dw_edma **dw)
@@ -599,6 +754,115 @@ static void test_bar_mapping(void)
     assert(mapped_bars == (BIT(0) | BIT(2) | BIT(3)));
 }
 
+static void test_queue_protocol(void)
+{
+    struct pci_dev pdev = endpoint();
+    struct dw_edma dw = { .pdev = &pdev, .dev_state = DX_DEV_LIVE, .link_state = DX_LINK_UP };
+    dx_download_msg fw = { .ready_flags = DX_DLMSG_READY_RTOS_BOOTED | DX_DLMSG_READY_QUEUE_V2 };
+    struct dxdev dev = { .type = DX_ACC, .dl = &fw };
+    struct dxrt_file_ctx ctx = { .dx = &dev, .binding = &dw };
+    struct mutex lock = {};
+    dxrt_queue_t queue = { .enable = 1, .host_lock = &lock };
+    dxrt_request_acc_t req = { .req_id = 42 };
+
+    binding = &dw;
+    dx_dev_publish(binding);
+    assert(dxrt_queue_proto_current() == DXRT_QUEUE_PROTO_V1);
+    assert(dxrt_npu_run_requset_acc(&dev, &req, &queue, &lock, DX_NORMAL_QUEUE0) == 0);
+    assert(v1_enqueues == 1 && v2_enqueues == 0 && queue_acks == 1);
+    assert(lock_doorbells == 1 && request_doorbells == 1);
+    assert(dxrt_fast_mmap(&ctx, NULL) == 0);
+    assert(dxrt_fast_ioctl(&ctx, 0, 0) == 0);
+
+    /* Model separate loads of the read-only parameter. */
+    dxrt_queue_proto_param = DXRT_QUEUE_PROTO_V2;
+    dev.fast_ack_due[DX_NORMAL_QUEUE0] = true;
+    assert(dxrt_fast_mmap(&ctx, NULL) == -EOPNOTSUPP);
+    assert(dxrt_fast_ioctl(&ctx, 0, 0) == -EOPNOTSUPP);
+    assert(dxrt_npu_run_requset_acc(&dev, &req, &queue, &lock, DX_NORMAL_QUEUE0) == 0);
+    assert(v1_enqueues == 1 && v2_enqueues == 1 && queue_acks == 1);
+    assert(lock_doorbells == 1 && request_doorbells == 2);
+    assert(dev.fast_ack_due[DX_NORMAL_QUEUE0]);
+
+    dxrt_queue_proto_param = 0;
+    assert(dxrt_queue_proto_current() == 0);
+    assert(dxrt_fast_mmap(&ctx, NULL) == -EOPNOTSUPP);
+    dev.recovery_epoch++;
+    fw.ready_flags &= ~DX_DLMSG_READY_QUEUE_V2;
+    assert(dxrt_queue_proto_current() == DXRT_QUEUE_PROTO_V2);
+    assert(dxrt_npu_run_requset_acc(&dev, &req, &queue, &lock, DX_NORMAL_QUEUE0) == -EOPNOTSUPP);
+    assert(v1_enqueues == 1 && v2_enqueues == 1 && dw.io_users == 1);
+    binding = NULL;
+}
+
+static void finish_readiness_on_unload(struct delayed_work *work)
+{
+    struct dxdev *dev = container_of(work, struct dxdev, recovery_ready_work);
+
+    dxrt_watch_late_ready(dev, dev->recovery_epoch, true);
+}
+
+static void test_readiness_teardown(void)
+{
+    dx_download_msg fw = {};
+    struct dxdev dev = { .dl = &fw, .recovery_epoch = 42 };
+
+    /* Readiness has started, so neither item is pending when unload begins. */
+    dev.recovery_ready_work.finish_running = finish_readiness_on_unload;
+    dxrt_recovery_state_deinit(&dev);
+    assert(dev.late_ready_epoch == dev.recovery_epoch && dev.late_need_drop);
+    assert(dev.late_ready_work.disabled && !dev.late_ready_work.pending);
+    assert(dev.recovery_ready_work.disabled && !dev.recovery_ready_work.finish_running);
+}
+
+static struct dxdev *recovering_dev;
+
+static void detach_during_recovery(void)
+{
+    dx_dev_unpublish(binding);
+    assert(binding->io_users == 1 && !binding->io_drained.done);
+}
+
+static void link_event_during_recovery(void)
+{
+    dxrt_link_event_notify(0, DX_PCIE_LINK_EV_DOWN, recovering_dev);
+    dxrt_link_event_notify(0, DX_PCIE_LINK_EV_UP, recovering_dev);
+}
+
+static void test_recovery_wait(bool phase_b, bool detach)
+{
+    struct pci_dev pdev = endpoint();
+    struct dw_edma dw = { .pdev = &pdev, .dev_state = DX_DEV_LIVE, .link_state = DX_LINK_UP };
+    dx_download_msg fw = { .ready_flags = phase_b ? 0 : DX_DLMSG_READY_MAILBOX_READY };
+    dxrt_device_message_t mailbox = {};
+    struct dxdev dev = { .type = DX_ACC, .dl = &fw, .msg = &mailbox, .dev_state = DXRT_STATE_READY };
+    struct dxrt_file_ctx ctx = { .dx = &dev, .binding = &dw };
+    dxrt_message_t cmd = {};
+    unsigned long started = jiffies;
+
+    binding = &dw;
+    dx_dev_publish(binding);
+    assert(dx_pcie_io_begin(0, ctx.binding) == &dw);
+    mailbox_reads = 0;
+    recovering_dev = &dev;
+    after_sleep = detach ? detach_during_recovery : link_event_during_recovery;
+    assert(dxrt_recovery_device(&dev, &cmd, &ctx) == -EAGAIN);
+    after_sleep = NULL;
+    recovering_dev = NULL;
+    assert(jiffies - started == 20 && mailbox_reads == (phase_b ? 2U : 1U));
+    assert(!dev.recovery_mutex.locked && dev.recovering);
+    if (detach) {
+        assert(dev.dev_state == DXRT_STATE_RECOVERING && dev.recovery_epoch == 1);
+        assert(dw.io_users == 1);
+    } else {
+        assert(dev.dev_state == DXRT_STATE_TRANSPORT_OK && dev.recovery_epoch == 2);
+        assert(dev.recovery_ready_work.pending);
+    }
+    dx_pcie_io_end(binding);
+    assert(dw.io_drained.done == detach);
+    binding = NULL;
+}
+
 int main(void)
 {
     remove_device(true);
@@ -617,5 +881,14 @@ int main(void)
     puts("PASS 7 high queue maps to BAR3 + 0x9e00 and uses its doorbells");
     test_bar_mapping();
     puts("PASS 8 each BAR maps once and probe returns mapping errors");
+    test_queue_protocol();
+    puts("PASS 9 V2-capable firmware defaults to V1 and V2 rejects fast mmap and ioctl");
+    test_readiness_teardown();
+    puts("PASS 10 unload prevents running readiness work from queuing the late watch");
+    test_recovery_wait(false, true);
+    test_recovery_wait(true, true);
+    test_recovery_wait(false, false);
+    test_recovery_wait(true, false);
+    puts("PASS 11 recovery exits both waits on detach or epoch change and preserves newer state");
     return 0;
 }
