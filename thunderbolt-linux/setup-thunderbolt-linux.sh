@@ -53,10 +53,9 @@ case $mode in
     --enroll) boltctl enroll --policy auto "$uuid" ;;
     --authorize) boltctl authorize "$uuid" ;;
 esac
-udevadm trigger --action=change --subsystem-match=pci \
-    --attr-match=vendor=0x1ff4 --attr-match=device=0x0100
+udevadm trigger --action=change --subsystem-match=pci --attr-match=vendor=0x1ff4
 for class in dxrt dx_dma; do
     udevadm trigger --action=change --subsystem-match="$class"
 done
 udevadm settle --timeout=15
-echo "Installed dxm1-open 3.2.3 and Thunderbolt udev rules. Run verify-thunderbolt-hotplug.sh to check."
+echo "Installed dxm1-open 3.3.0 and Thunderbolt udev rules. Run verify-thunderbolt-hotplug.sh to check."

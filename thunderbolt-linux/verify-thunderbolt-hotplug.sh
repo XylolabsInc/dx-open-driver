@@ -29,7 +29,7 @@ enumerate() {
     local dev
     devices=()
     for dev in /sys/bus/pci/devices/*; do
-        [[ $(value "$dev/vendor") == 0x1ff4 && $(value "$dev/device") == 0x0100 ]] || continue
+        [[ $(value "$dev/vendor") == 0x1ff4 && $(value "$dev/device") =~ ^0x0[01]00$ ]] || continue
         devices+=("$dev")
     done
 }
@@ -88,7 +88,7 @@ for domain in /sys/bus/thunderbolt/devices/domain*; do
         "$(value "$domain/security")" "$(value "$domain/iommu_dma_protection")"
 done
 enumerate
-(( ${#devices[@]} )) || die "No 1ff4:0100 endpoint. Check boltctl list and lspci -tvnn."
+(( ${#devices[@]} )) || die "No DX-M1 (1ff4:0000 or 1ff4:0100). Check boltctl list and lspci -tvnn."
 if [[ -n $bdf ]]; then
     target=/sys/bus/pci/devices/${bdf,,}
     [[ " ${devices[*]} " == *" $target "* ]] || die "No DX-M1 at $bdf."
