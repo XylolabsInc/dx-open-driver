@@ -560,6 +560,8 @@ int dx_pcie_reset_dma_channels(int dev_id)
 	}
 
 	pr_info("[%s] resetting DMA channels for dev %d\n", __func__, dev_id);
+	for (i = 0; i < dw->wr_ch_cnt + dw->rd_ch_cnt; i++)
+		WRITE_ONCE(dw->chan[i].fast_dirty, true);
 
 	/* Guard against use-after-free during concurrent PCI remove */
 	if (atomic_read(&dw->dev_state) == DX_DEV_REMOVING) {

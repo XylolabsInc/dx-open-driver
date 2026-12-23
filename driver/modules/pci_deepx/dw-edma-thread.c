@@ -24,6 +24,7 @@
 #include <linux/sched/signal.h>
 #include "dx_lib.h"
 #include "dx_message.h"
+#include "dx_fast_trace.h"
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0))
 #include <linux/sched/task.h>
@@ -386,6 +387,7 @@ static void dw_edma_callback(void *arg)
 	bool write = READ_ONCE(info->profile_write);
 
 	/* The per-channel record outlives the submitting thread's stack. */
+	dx_ft_first(info->dev_n, (write ? DX_FT_H2D : DX_FT_D2H) + DX_FT_CB, ktime_get_ns());
 	dx_pcie_end_profile(PCIE_ISR_EXEC_T, len, info->dev_n, npu, write);
 	dx_pcie_start_profile(PCIE_WAKEUP_LATENCY_T, len, info->dev_n, npu, write);
 	smp_store_release(&info->dma_done.done, true);
@@ -721,6 +723,10 @@ static int dw_edma_sg_process(struct dw_edma_info *info,
 	dev = chan->device->dev;
 	cb = info->cb;
 	dw_chan = dchan2dw_edma_chan(chan);
+	if (cb->fast)
+		dx_ft_xfer(info->dev_n, cb->write, DX_FT_PREP);
+	/* A later polled block must re-read this channel's status first. */
+	WRITE_ONCE(dw_chan->fast_dirty, true);
 
 	if (info->cb->npu_run) {
 		dw_chan->en_lie = true;
@@ -905,6 +911,8 @@ static int dw_edma_sg_process(struct dw_edma_info *info,
 	 * Those paths safely complete the descriptor and wake us with
 	 * cb->result = -EIO. */
 	dx_pcie_start_profile(PCIE_DMA_XFER_T, info->cb->len, info->dev_n, info->cb->npu_id, info->cb->write);
+	if (cb->fast)
+		dx_ft_xfer(info->dev_n, cb->write, DX_FT_BELL);
 	dma_async_issue_pending(chan);
 
 
@@ -915,6 +923,8 @@ static int dw_edma_sg_process(struct dw_edma_info *info,
 #endif
 
 	ret = dw_edma_wait_done(info, chan, start_epoch, true);
+	if (cb->fast)
+		dx_ft_xfer(info->dev_n, cb->write, DX_FT_SEEN);
 
 	dx_pcie_end_profile(PCIE_WAKEUP_LATENCY_T, info->cb->len, info->dev_n, info->cb->npu_id, info->cb->write);
 
@@ -1110,6 +1120,8 @@ err_alloc_descs:
 		sg_free_table(sgt);
 	dx_pcie_end_profile(PCIE_SG_FREE_T, cb->len, info->dev_n, cb->npu_id, cb->write);
 	info->done = true; 
+	if (cb->fast)
+		dx_ft_xfer(info->dev_n, cb->write, DX_FT_XEXIT);
 
 	return cb->result; // Return 0 on success, negative error code on failure
 }
@@ -1188,6 +1200,32 @@ int dw_edma_run(struct dx_dma_io_cb * cb, struct dma_chan *dma_ch, int dev_n, in
 
 	return ret;
 }
+
+/* Polled fast-ABI blocks take the same per-direction run lock as
+ * dw_edma_run() for npu 0, so the two never program one channel at once.
+ */
+bool dw_edma_run_trylock(int dev_n, int ch)
+{
+	struct dw_edma_info *info;
+
+	if (dev_n < 0 || dev_n >= MAX_DEV_NUM || (unsigned int)ch >= EDMA_CH_END)
+		return false;
+	info = &test_info[dev_n][0][ch];
+	if (!mutex_trylock(&info->lock))
+		return false;
+	if (!info->init || !info->done) {
+		mutex_unlock(&info->lock);
+		return false;
+	}
+	return true;
+}
+EXPORT_SYMBOL_GPL(dw_edma_run_trylock);
+
+void dw_edma_run_unlock(int dev_n, int ch)
+{
+	mutex_unlock(&test_info[dev_n][0][ch].lock);
+}
+EXPORT_SYMBOL_GPL(dw_edma_run_unlock);
 
 int dw_edma_thread_init(int dev_n)
 {

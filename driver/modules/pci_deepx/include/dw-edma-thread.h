@@ -46,6 +46,8 @@ struct dw_edma_info {
 };
 
 extern int dw_edma_run(struct dx_dma_io_cb * cb, struct dma_chan *dma_ch, int dev_n, int ch);
+bool dw_edma_run_trylock(int dev_n, int ch);
+void dw_edma_run_unlock(int dev_n, int ch);
 extern int dw_edma_dma_allocation(struct dma_chan *target, struct dma_chan **selected);
 extern void dw_edma_dma_deallocation(struct dma_chan **_chan);
 

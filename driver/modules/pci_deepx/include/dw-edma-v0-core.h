@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
+// Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
+// Modified 2026-12-14 for DX-M1 PCIe and runtime support.
 /*
  * Derived from Linux kernel drivers/dma/dw-edma/:
  * Copyright (c) 2018-2019 Synopsys, Inc. and/or its affiliates.
@@ -42,6 +44,11 @@ int dw_edma_v0_core_launch_precopied(struct dw_edma_chunk *chunk);
 int dw_edma_v0_core_device_config(struct dw_edma_chan *chan);
 void dw_edma_v0_core_engine_disable(struct dw_edma_chan *chan);
 void dw_edma_v0_core_engine_enable(struct dw_edma_chan *chan);
+/* Fast ABI polled single-block transfers (no completion interrupt). */
+void dw_edma_v0_core_fast_start(struct dw_edma_chan *chan, u64 sar, u64 dar, u32 len);
+int dw_edma_v0_core_fast_poll(struct dw_edma_chan *chan);
+void dw_edma_v0_core_fast_clear(struct dw_edma_chan *chan);
+bool dw_edma_v0_core_fast_abort(struct dw_edma_chan *chan);
 /* eDMA debug fs callbacks */
 void dw_edma_v0_core_debugfs_on(struct dw_edma_chip *chip);
 void dw_edma_v0_core_debugfs_off(struct dw_edma_chip *chip);

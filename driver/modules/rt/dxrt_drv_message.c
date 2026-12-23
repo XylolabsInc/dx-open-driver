@@ -701,6 +701,8 @@ static int dxrt_schedule(struct dxdev* dev, dxrt_message_t *msg, struct dxrt_fil
                 ret = -EINVAL;
             }
             pr_debug("%d: %s: sub_cmd:%d, bound:%d, queue:%d\n", num, __func__, msg->sub_cmd, data.bound, data.queue);
+            if (ret == 0)
+                atomic_inc(&dev->sched_gen);
             if (ret == 0) {
                 if (dev->msg) {
                     void __iomem *data_base = DXRT_MSG_DATA_ADDR(dev);
@@ -911,7 +913,15 @@ static int dxrt_npu_run_requset_acc(struct dxdev* dev, dxrt_request_acc_t *req,
         ret = dxrt_enqueue_v2(queue, req);
         if (ret == 0)
             (void)dx_pcie_notify_req_to_device(num, q_num, 0);
-    } else if (dxrt_is_queue_full(queue)) {
+        goto unlock_queue;
+    }
+    /* A fast session may have left this queue's last ACK unobserved. */
+    if (q_num >= 0 && q_num <= DX_NORMAL_QUEUE_MAX && dev->fast_ack_due[q_num]) {
+        if (dxrt_enqueue_irq_done(queue))
+            pr_warn("%s: owed enqueue ACK never arrived\n", __func__);
+        dev->fast_ack_due[q_num] = false;
+    }
+    if (dxrt_is_queue_full(queue)) {
         ret = -EBUSY;
         pr_debug( "%s: %d rejected.\n", __func__, req->req_id);
     } else {

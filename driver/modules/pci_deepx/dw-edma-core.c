@@ -46,6 +46,7 @@
 #include "dx_pcie_api.h"
 #include "dw-edma-thread.h"
 #include "dx_message.h"
+#include "dx_fast_trace.h"
 #include "dw-edma-mem.h"
 
 #ifdef DX_DEBUG_ENABLE /*DEEPX MODIFIED*/
@@ -2479,6 +2480,10 @@ static irqreturn_t user_irq_service(int irq, struct dx_dma_user_irq *user_irq)
 		pr_err("Invalid user_irq\n");
 		return IRQ_NONE;
 	}
+	if (dx_ft_on(user_irq->dw->idx)) {
+		dx_ft_first(user_irq->dw->idx, DX_FT_RESP_ISR, ktime_get_ns());
+		dx_ft_first(user_irq->dw->idx, DX_FT_RESP_CPU, raw_smp_processor_id() + 1);
+	}
 	dbg_irq("event irq data : %d[%p,%p]\n", user_irq->events_irq, &user_irq->events_irq, &user_irq->events_wq);
 
 #if IS_ENABLED(CONFIG_DX_AI_ACCEL_RT)
@@ -2808,6 +2813,8 @@ static irqreturn_t dw_edma_interrupt(int irq, void *data, bool write)
 #ifdef DMA_PERF_MEASURE
 	struct dw_edma_info *info;
 #endif
+	u64 isr_ns = dx_ft_on(dw->idx) ? ktime_get_ns() : 0;
+
 	if (!dx_pcie_ready(dw))
 		return IRQ_NONE;
 	if (write) {
@@ -2835,6 +2842,12 @@ static irqreturn_t dw_edma_interrupt(int irq, void *data, bool write)
 	}
 
 	val &= mask;
+	if (val && isr_ns) {
+		/* eDMA WRITE (device to host) completes D2H, READ completes H2D. */
+		dx_ft_first(dw->idx, (write ? DX_FT_D2H : DX_FT_H2D) + DX_FT_ISR, isr_ns);
+		dx_ft_first(dw->idx, write ? DX_FT_D2H_CPU : DX_FT_H2D_CPU,
+			    raw_smp_processor_id() + 1);
+	}
 #ifdef DMA_PERF_MEASURE
 	if (val && g_perf_enabled) {
 		for_each_set_bit(pos, &val, total) {
@@ -3053,6 +3066,8 @@ static int dw_edma_channel_setup(struct dw_edma_chip *chip, bool write,
 		chan->request = EDMA_REQ_NONE;
 		chan->status = EDMA_ST_IDLE;
 		chan->aborted = false;
+		chan->fast_polling = false;
+		chan->fast_dirty = true;	/* first polled block reads CS */
 		atomic64_set(&chan->done_status_seen_cnt, 0);
 		atomic64_set(&chan->done_isr_cnt, 0);
 		atomic64_set(&chan->done_replay_cnt, 0);

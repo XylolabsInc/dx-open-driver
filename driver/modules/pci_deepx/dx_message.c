@@ -21,6 +21,7 @@
 #include "dx_message.h"
 #include "dx_cdev_ctrl.h"
 #include "dx_mmio_compat.h"
+#include "dx_fast_trace.h"
 
 #define MSGRAM_MSG_OFFSET_V3       (0x7000) /* Base address of message */
 #define MSGRAM_REQUEST0_OFFSET_V3  (0x1000)
@@ -202,11 +203,70 @@ int dx_pcie_is_response_queue_empty(u32 dev_id, int dma_ch)
 }
 EXPORT_SYMBOL_GPL(dx_pcie_is_response_queue_empty);
 
-void dx_fast_responses(struct dw_edma *dw, bool enabled)
+void dx_fast_responses(struct dw_edma *dw, u8 mode)
 {
-	WRITE_ONCE(dw->short_response, enabled);
+	WRITE_ONCE(dw->short_response, mode);
 }
 EXPORT_SYMBOL_GPL(dx_fast_responses);
+
+/* Identity, status and timing fields precede the echoed DMA words. */
+#define DX_FAST_RESP_HEAD offsetof(dx_pcie_response_t, data)
+
+static void dx_fast_resp_head(const void __iomem *src, dx_pcie_response_t *r)
+{
+	u64 b[DX_FAST_RESP_HEAD / 8];
+	unsigned int i;
+
+	BUILD_BUG_ON(DX_FAST_RESP_HEAD != 32);
+	for (i = 0; i < ARRAY_SIZE(b); i++)
+		b[i] = readq(src + 8 * i);
+	memset(r, 0, sizeof(*r));
+	memcpy(r, b, sizeof(b));
+}
+
+u32 dx_fast_resp_id(struct dw_edma *dw, int ch)
+{
+	if (!dw || !dw->dx_msg || ch < 0 || ch >= DX_PCIE_RESP_NUM)
+		return 0;
+	return readl(dw->dx_msg->response[ch]);
+}
+EXPORT_SYMBOL_GPL(dx_fast_resp_id);
+
+/* Poll one response slot for @id without consuming it. The ISR still runs
+ * and queues the same response; the fast path compares and discards that
+ * copy. 64-bit reads: {req_id, inf_time} to poll, then {argmax,
+ * model_type, model_format, status} and {ppu_filter_num, proc_id}, then
+ * the first two again. The record is taken only when the second reads
+ * equal the first, so a change between the two reads is noticed;
+ * otherwise the caller polls again. The queue and channel words are not read; the caller fills them.
+ * Returns 1 on a match.
+ */
+int dx_fast_resp_peek(struct dw_edma *dw, int ch, u32 id, void *response)
+{
+	const void __iomem *src;
+	dx_pcie_response_t *r = response;
+	u64 b[3];
+
+	BUILD_BUG_ON(offsetof(dx_pcie_response_t, inf_time) != 4 ||
+		     offsetof(dx_pcie_response_t, argmax) != 8 ||
+		     offsetof(dx_pcie_response_t, status) != 12 ||
+		     offsetof(dx_pcie_response_t, ppu_filter_num) != 16 ||
+		     offsetof(dx_pcie_response_t, proc_id) != 20);
+	if (!dw || !dw->dx_msg || ch < 0 || ch >= DX_PCIE_RESP_NUM)
+		return -EINVAL;
+	src = dw->dx_msg->response[ch];
+	b[0] = readq(src);
+	if (lower_32_bits(b[0]) != id)
+		return 0;
+	b[1] = readq(src + 8);
+	b[2] = readq(src + 16);
+	if (readq(src) != b[0] || readq(src + 8) != b[1])
+		return 0;
+	memset(r, 0, sizeof(*r));
+	memcpy(r, b, sizeof(b));
+	return 1;
+}
+EXPORT_SYMBOL_GPL(dx_fast_resp_peek);
 
 void dx_pcie_enqueue_response(u32 dev_id, int dma_ch)
 {
@@ -238,7 +298,10 @@ void dx_pcie_enqueue_response(u32 dev_id, int dma_ch)
 		list_del_init(&entry->list);
 	}
 
-	if (READ_ONCE(dw->short_response)) {
+	if (READ_ONCE(dw->short_response) == 2) {
+		/* Fast sessions use neither the echoed words nor bandwidth. */
+		dx_fast_resp_head(dx_msg->response[dma_ch], &entry->response);
+	} else if (READ_ONCE(dw->short_response)) {
 		/* v3 owns its DMA addresses. Skip six echoed address/length
 		 * words while retaining status, identity and bandwidth data. */
 		const void __iomem *src = dx_msg->response[dma_ch];
@@ -252,6 +315,7 @@ void dx_pcie_enqueue_response(u32 dev_id, int dma_ch)
 		dx_memcpy_fromio32(&entry->response, dx_msg->response[dma_ch],
 				   sizeof(entry->response));
 	}
+	dx_ft_first(dev_id, DX_FT_RESP_READ, ktime_get_ns());
 	proc_id = entry->response.proc_id;
 	list_add_tail(&entry->list, &dx_msg->responses[dma_ch].list);
 	dbg_msg("%s: dev_id %d, ch %d, req_id %d, proc_id %d, pool %d",

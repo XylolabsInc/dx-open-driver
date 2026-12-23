@@ -569,10 +569,12 @@ static void notify_peer_channels(struct dw_edma_chan *initiator)
 	for (i = start; i < end; i++) {
 		struct dw_edma_chan *peer = &dw->chan[i];
 
+		/* Every channel of this direction was reset. */
+		WRITE_ONCE(peer->fast_dirty, true);
 		if (peer == initiator)
 			continue;
 
-		if (peer->status == EDMA_ST_BUSY) {
+		if (peer->status == EDMA_ST_BUSY || READ_ONCE(peer->fast_polling)) {
 			pr_warn("CH%d: peer channel killed by engine_en cycle (initiator CH%d)\n",
 				peer->id, initiator->id);
 			WRITE_ONCE(peer->hw_err, true);
@@ -707,6 +709,9 @@ void dw_edma_v0_core_engine_cycle(struct dw_edma_chan *chan)
 static void edma_reprogram_hw(struct dw_edma *dw)
 {
 	int i;
+
+	for (i = 0; i < dw->wr_ch_cnt + dw->rd_ch_cnt; i++)
+		WRITE_ONCE(dw->chan[i].fast_dirty, true);
 
 	/* Clean slate — mask and clear all pending interrupts */
 	SET_BOTH_32(dw, int_mask,
@@ -1823,6 +1828,100 @@ static void dw_edma_v0_xfer_llm_not(struct dw_edma_chunk *chunk)
 	WRITE_ONCE(chan->xfer_started, true);
 	SET_RW_32(dw, chan->dir, doorbell,
 		  FIELD_PREP(EDMA_V0_DOORBELL_CH_MASK, chan->id));
+}
+
+/*
+ * Fast ABI: program one non-linked-list block with RIE/LIE clear, so the
+ * transfer raises neither the host MSI nor the EP-local interrupt. The
+ * caller owns the channel (chan ownership lock, no dmaengine descriptor in
+ * flight) and polls dw_edma_v0_core_fast_poll() for completion. All writes
+ * are posted; the doorbell is last.
+ */
+void dw_edma_v0_core_fast_start(struct dw_edma_chan *chan, u64 sar, u64 dar, u32 len)
+{
+	struct dw_edma *dw = chan->chip->dw;
+
+	SET_CH_32(dw, chan->dir, chan->id, ch_control1, 0);
+	SET_CH_32(dw, chan->dir, chan->id, transfer_size, len);
+	SET_CH_32(dw, chan->dir, chan->id, sar.lsb, lower_32_bits(sar));
+	SET_CH_32(dw, chan->dir, chan->id, sar.msb, upper_32_bits(sar));
+	SET_CH_32(dw, chan->dir, chan->id, dar.lsb, lower_32_bits(dar));
+	SET_CH_32(dw, chan->dir, chan->id, dar.msb, upper_32_bits(dar));
+	WRITE_ONCE(chan->last_xfer_start_jiffies, jiffies);
+	SET_RW_32(dw, chan->dir, doorbell,
+		  FIELD_PREP(EDMA_V0_DOORBELL_CH_MASK, chan->id));
+}
+
+/* 1: done, 0: not yet, <0: error. The MMIO read cannot pass the doorbell
+ * (PCIe ordering), and its completion cannot pass the channel's earlier
+ * device-to-host data writes, so "done" implies the data is visible. A
+ * stopped channel with bytes left has not consumed the doorbell yet.
+ */
+int dw_edma_v0_core_fast_poll(struct dw_edma_chan *chan)
+{
+	struct dw_edma *dw = chan->chip->dw;
+	u32 ctrl = GET_CH_32(dw, chan->dir, chan->id, ch_control1);
+	u32 cs;
+
+	if (ctrl == U32_MAX)
+		return -ENODEV;
+	cs = FIELD_GET(EDMA_V0_CH_STATUS_MASK, ctrl);
+	if (cs == 2)
+		return -EIO;
+	if (cs != 3)
+		return 0;
+	return GET_CH_32(dw, chan->dir, chan->id, transfer_size) == 0;
+}
+
+/* Stop a polled block that did not complete. Whenever bytes remain (it
+ * may be running, or not have consumed its doorbell yet) ring STOP and
+ * wait for CS to leave RUNNING, falling back to an engine_en cycle; soft
+ * reset on CS=2. Process context, channel owned by the caller. True if CS
+ * is 0 or 3 afterwards.
+ */
+bool dw_edma_v0_core_fast_abort(struct dw_edma_chan *chan)
+{
+	struct dw_edma *dw = chan->chip->dw;
+	u32 cs, left;
+	int i;
+
+	if (dw_edma_v0_core_ch_status_checked(chan, &cs))
+		return false;
+	left = GET_CH_32(dw, chan->dir, chan->id, transfer_size);
+	if (left == U32_MAX)
+		return false;
+	if (cs == 1 || left) {
+		SET_RW_32(dw, chan->dir, doorbell, EDMA_V0_DOORBELL_STOP |
+			  FIELD_PREP(EDMA_V0_DOORBELL_CH_MASK, chan->id));
+		for (i = 0; i < 1000 && cs == 1; i++) {
+			udelay(1);
+			if (dw_edma_v0_core_ch_status_checked(chan, &cs))
+				return false;
+		}
+		if (cs == 1) {
+			dw_edma_v0_core_engine_cycle(chan);
+			if (dw_edma_v0_core_ch_status_checked(chan, &cs))
+				return false;
+		}
+	}
+	if (cs == 2) {
+		dw_edma_v0_core_ch_soft_reset(chan);
+		if (dw_edma_v0_core_ch_status_checked(chan, &cs))
+			return false;
+	}
+	return cs == 0 || cs == 3;
+}
+
+/* Drop the Done/Abort status a polled block left behind, so a later
+ * interrupt-driven transfer cannot mistake it for its own completion.
+ */
+void dw_edma_v0_core_fast_clear(struct dw_edma_chan *chan)
+{
+	struct dw_edma *dw = chan->chip->dw;
+
+	SET_RW_32(dw, chan->dir, int_clear,
+		  FIELD_PREP(EDMA_V0_DONE_INT_MASK, BIT(chan->id)) |
+		  FIELD_PREP(EDMA_V0_ABORT_INT_MASK, BIT(chan->id)));
 }
 
 void dw_edma_v0_core_engine_disable(struct dw_edma_chan *chan)

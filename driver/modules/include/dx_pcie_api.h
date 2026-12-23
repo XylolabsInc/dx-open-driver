@@ -64,9 +64,20 @@ struct vm_area_struct;
 struct dx_fast_window *dx_fast_window_map(struct dw_edma *dw,
                                          struct vm_area_struct *vma, void **cpu);
 void dx_fast_window_free(struct dx_fast_window *w);
-void dx_fast_responses(struct dw_edma *dw, bool enabled);
+void dx_fast_responses(struct dw_edma *dw, u8 mode);
 int dx_fast_transfer(struct dw_edma *dw, struct dx_fast_window *w, void *owner,
                      u64 ep, u64 va, size_t offset, u32 len, bool write, u32 spin_us);
+struct dx_fast_xfer {
+	void *chan, *lock;
+	int epoch, run;
+	bool write, active;
+	bool unsafe;	/* failed and could not be stopped: keep the window */
+};
+int dx_fast_pdma_start(struct dw_edma *dw, struct dx_fast_window *w, u64 ep,
+		       size_t offset, u32 len, bool write, struct dx_fast_xfer *x);
+int dx_fast_pdma_wait(struct dw_edma *dw, struct dx_fast_xfer *x, u32 spin_us);
+int dx_fast_resp_peek(struct dw_edma *dw, int ch, u32 id, void *response);
+u32 dx_fast_resp_id(struct dw_edma *dw, int ch);
 
 /* PCIe EXternal API */
 int dx_sgdma_init(int dev_id);

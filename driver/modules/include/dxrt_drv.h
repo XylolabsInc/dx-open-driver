@@ -554,6 +554,14 @@ struct dxdev {
     struct mutex request_queue2_mutex;
     struct mutex request_high_queue_mutex;
 
+    /* Fast ABI (rt/dxrt_fast.inc). Request ids stay unique across
+     * sessions; fast_ack_due[q] (guarded by queue q's mutex) marks an
+     * enqueue whose irq_done ACK was not awaited; sched_gen changes on
+     * every SCHEDULE so cached queue geometry is re-read. */
+    atomic_t fast_serial;
+    bool fast_ack_due[DX_NORMAL_QUEUE_MAX + 1];
+    atomic_t sched_gen;
+
     struct task_struct *request_handler;
     wait_queue_head_t request_wq;
     dxrt_request_list_t requests;

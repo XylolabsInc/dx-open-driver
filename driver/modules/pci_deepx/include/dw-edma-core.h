@@ -258,6 +258,11 @@ struct dw_edma_chan {
 	enum dw_edma_status		status;
 	u8						configured;
 	u8 						en_lie;   /* Generate a local interrupt to start npu */
+	/* Fast ABI: a polled block owns the channel (peer engine resets must
+	 * flag it like a busy channel), and CS must be re-read before the next
+	 * polled block after a failure or any dmaengine transfer. */
+	bool					fast_polling;
+	bool					fast_dirty;
 	bool					is_llm;   /* Enable Linked List Mode */
 	bool					aborted;  /* Set by abort ISR, checked by sg_process */
 	bool					hw_err;   /* Channel stuck in CS=2, HW irrecoverable */
@@ -455,7 +460,7 @@ struct dw_edma {
 	struct completion io_drained;
 	bool published;
 	bool shutting_down;
-	bool short_response;
+	u8 short_response;	/* 0: full, 1: skip echoed words, 2: 64-bit reads, no bandwidth */
 	bool resume_handshake;
 	bool restore_d3cold;
 	struct pci_saved_state *probe_state;

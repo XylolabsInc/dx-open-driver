@@ -1,6 +1,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
+#include "dx_fast_trace.h"
+
+struct dx_fast_trace dx_fast_tr[DX_FT_DEVS];
+EXPORT_SYMBOL_GPL(dx_fast_tr);
+
+/* Test hook (one shot): abandon the next polled block (1) or the next
+ * device-to-host block (2) right after its doorbell, so
+ * dx_fast_pdma_wait() stops a live transfer. */
+static uint fast_dma_fault;
+module_param(fast_dma_fault, uint, 0644);
+MODULE_PARM_DESC(fast_dma_fault, "Test only: abort the next polled DMA block (1) or D2H block (2)");
+
 /* The RT file owns this window. File-backed VMAs retain the file reference.
  * Never rediscover a device by minor when dropping a detached window.
  */
@@ -99,3 +111,158 @@ int dx_fast_transfer(struct dw_edma *dw, struct dx_fast_window *w, void *owner,
 	return ret < 0 ? ret : (ret || cb.result ? -EIO : 0);
 }
 EXPORT_SYMBOL_GPL(dx_fast_transfer);
+
+/*
+ * Polled transfer on the coherent window (fast_opt bit 2). Bypasses
+ * dmaengine: no descriptor allocation, no completion MSI, no ISR status
+ * reads and no tasklet. The run lock and channel ownership of
+ * dw_edma_run() exclude dmaengine users of the same channel until
+ * dx_fast_pdma_wait() returns; a busy, failed or unidle channel is
+ * refused with -EAGAIN and the caller falls back to dmaengine.
+ */
+int dx_fast_pdma_start(struct dw_edma *dw, struct dx_fast_window *w, u64 ep,
+		       size_t offset, u32 len, bool write, struct dx_fast_xfer *x)
+{
+	struct dma_chan *dchan = write ? dw->rd_dma_chan[0] : dw->wr_dma_chan[0];
+	int run = write ? 0 : 1;
+	struct dw_edma_chan *chan;
+	struct dma_chan_lock *lock;
+	unsigned long flags, vflags;
+	bool busy;
+	u32 cs;
+	u64 host;
+
+	x->active = false;
+	if (!dx_pcie_ready(dw) || !dchan || !dchan->device ||
+	    dchan->device->dev != w->dev || !len)
+		return -ENODEV;
+	if (offset < PAGE_SIZE || offset > w->bytes || len > w->bytes - offset)
+		return -ERANGE;
+	chan = dchan2dw_edma_chan(dchan);
+	if (chan->dir == EDMA_DIR_READ ? chan->id >= EDMA_MAX_RD_CH : chan->id >= EDMA_MAX_WR_CH)
+		return -EINVAL;
+	if (!dw_edma_run_trylock(dw->idx, run))
+		return -EAGAIN;
+	lock = chan->dir == EDMA_DIR_READ ? &dw->rd_dma_chan_locks[chan->id] :
+					    &dw->wr_dma_chan_locks[chan->id];
+	if (!dx_dma_try_acquire_chan_ownership(lock, &flags)) {
+		dw_edma_run_unlock(dw->idx, run);
+		return -EAGAIN;
+	}
+	spin_lock_irqsave(&chan->vc.lock, vflags);
+	busy = READ_ONCE(chan->xfer_started) || chan->status != EDMA_ST_IDLE ||
+	       READ_ONCE(chan->hw_err) || atomic_read(&dw->dev_state) != DX_DEV_LIVE;
+	spin_unlock_irqrestore(&chan->vc.lock, vflags);
+	/* After a failure or a dmaengine transfer, start only from CS 0 or 3. */
+	if (!busy && READ_ONCE(chan->fast_dirty)) {
+		busy = dw_edma_v0_core_ch_status_checked(chan, &cs) || (cs != 0 && cs != 3);
+		if (!busy)
+			WRITE_ONCE(chan->fast_dirty, false);
+	}
+	if (busy) {
+		dx_dma_release_chan_ownership(lock, &flags);
+		dw_edma_run_unlock(dw->idx, run);
+		return -EAGAIN;
+	}
+	host = w->dma + offset;
+	x->chan = chan;
+	x->lock = lock;
+	x->run = run;
+	x->epoch = atomic_read(&dw->recovery_epoch);
+	x->write = write;
+	x->active = true;
+	WRITE_ONCE(chan->fast_polling, true);
+	dx_ft_xfer(dw->idx, write, DX_FT_PREP);
+	dma_wmb();
+	dx_ft_xfer(dw->idx, write, DX_FT_BELL);
+	if (write)	/* eDMA READ channel: host memory to device DRAM */
+		dw_edma_v0_core_fast_start(chan, host, ep, len);
+	else		/* eDMA WRITE channel: device DRAM to host memory */
+		dw_edma_v0_core_fast_start(chan, ep, host, len);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(dx_fast_pdma_start);
+
+/*
+ * Ownership is released only once the block can no longer write host
+ * memory: completed, stopped by STOP doorbell or engine reset, or killed by
+ * recovery (epoch change, hw_err, dead link). If the channel cannot be
+ * stopped, x->unsafe tells the caller to keep the window allocated.
+ */
+int dx_fast_pdma_wait(struct dw_edma *dw, struct dx_fast_xfer *x, u32 spin_us)
+{
+	struct dw_edma_chan *chan = x->chan;
+	u64 start = ktime_get_ns(), now;
+	u64 spin_end = start + (u64)max(spin_us, 100U) * NSEC_PER_USEC;
+	u64 deadline = start + 500ULL * NSEC_PER_MSEC;
+	unsigned long flags;
+	u32 polls = 0;
+	int ret;
+
+	if (!x->active)
+		return -EINVAL;
+	if (unlikely(READ_ONCE(fast_dma_fault)) &&
+	    ((!x->write && cmpxchg(&fast_dma_fault, 2, 0) == 2) ||
+	     cmpxchg(&fast_dma_fault, 1, 0) == 1)) {
+		pr_info("dx_fast: fast_dma_fault: abandoning a live %s block\n",
+			x->write ? "H2D" : "D2H");
+		ret = -ETIMEDOUT;
+		goto failed;
+	}
+	for (;;) {
+		if (atomic_read(&dw->recovery_epoch) != x->epoch ||
+		    READ_ONCE(chan->hw_err) || !dx_pcie_ready(dw)) {
+			ret = -ECANCELED;	/* recovery owns the channel */
+			break;
+		}
+		polls++;
+		ret = dw_edma_v0_core_fast_poll(chan);
+		if (ret)
+			break;
+		now = ktime_get_ns();
+		if (now > deadline) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+		if (now < spin_end && !need_resched())
+			cpu_relax();
+		else
+			usleep_range(5, 20);
+	}
+failed:
+	dx_ft_xfer(dw->idx, x->write, DX_FT_SEEN);
+	if (dx_ft_on(dw->idx))
+		dx_fast_tr[dw->idx].t[DX_FT_POLLS] += polls;
+	if (ret == 1) {
+		dw_edma_v0_core_fast_clear(chan);
+		ret = 0;
+	} else {
+		if (ret == -ETIMEDOUT || ret == -EIO) {
+			/* Still ours: stop it before anyone reuses the window. */
+			bool idle = dw_edma_v0_core_fast_abort(chan);
+
+			dw_edma_v0_core_fast_clear(chan);
+			if (!idle) {
+				x->unsafe = true;
+#if IS_ENABLED(CONFIG_DX_AI_ACCEL_RT)
+				dx_pcie_enqueue_event_response(dw->idx,
+							       ERR_PCIE_DMA_CH_FAIL(chan->id));
+#endif
+			}
+		}
+		WRITE_ONCE(chan->fast_dirty, true);
+		pr_err_ratelimited("dx_fast: polled %s transfer failed (%d) after %u polls%s\n",
+				   x->write ? "H2D" : "D2H", ret, polls,
+				   x->unsafe ? ", channel not stopped" : "");
+		if (ret == -ECANCELED)
+			ret = -EIO;
+	}
+	dma_rmb();
+	WRITE_ONCE(chan->fast_polling, false);
+	x->active = false;
+	dx_dma_release_chan_ownership(x->lock, &flags);
+	dw_edma_run_unlock(dw->idx, x->run);
+	dx_ft_xfer(dw->idx, x->write, DX_FT_XEXIT);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(dx_fast_pdma_wait);
