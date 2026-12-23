@@ -15,20 +15,23 @@
 enum {
 	FAST_OPT_SUBMIT = 1U << 0,	/* cached queue geometry, fewer MMIO reads */
 	FAST_OPT_RESP = 1U << 1,	/* 64-bit response reads, no bandwidth words */
-	FAST_OPT_PDMA = 1U << 2,	/* coherent or registered polled eDMA */
+	FAST_OPT_PDMA = 1U << 2,	/* polled eDMA on the coherent window */
 	FAST_OPT_OVERLAP = 1U << 3,	/* H2D overlaps the queue lock (needs PDMA) */
 	FAST_OPT_RPOLL = 1U << 4,	/* poll the response slot while spinning */
 	/* 1U << 5 is not used. */
 	FAST_OPT_PRIO = 1U << 6,	/* request prior = N_PRIORITY_HIGH */
 	FAST_OPT_BOUND = 1U << 7,	/* request bound = fast_bound */
 	FAST_OPT_NOACK = 1U << 8,	/* do not wait for the enqueue ACK */
+	/* Polled scatter-gather eDMA for registered buffers. Off by default
+	 * until the polled and dmaengine hashes match on the target host. */
+	FAST_OPT_PSG = 1U << 9,
 };
 
 #define FAST_OPT_DEFAULT (FAST_OPT_SUBMIT | FAST_OPT_RESP | FAST_OPT_PDMA | FAST_OPT_OVERLAP | \
 			  FAST_OPT_RPOLL | FAST_OPT_PRIO | FAST_OPT_NOACK)
 static uint fast_opt = FAST_OPT_DEFAULT;
 module_param(fast_opt, uint, 0644);
-MODULE_PARM_DESC(fast_opt, "Fast ABI dispatch options (bitmask, default 0x15f, 0 = 3.0.0 behaviour)");
+MODULE_PARM_DESC(fast_opt, "Fast ABI dispatch options (bitmask, default 0x15f, 0 = 3.0.0 behaviour, 0x200 = polled SG for registered buffers)");
 static uint fast_bound = N_BOUND_INF_ONLY_NPU0;
 module_param(fast_bound, uint, 0644);
 MODULE_PARM_DESC(fast_bound, "npu_bound_op used with fast_opt bit 7");
@@ -937,13 +940,11 @@ static int fast_copy(struct dxrt_file_ctx *ctx, struct dx_fast_xfer *x, bool wri
 	u64 ep = ctx->fast_info.mem_addr + p->input_offset + gap;
 	int ret = -EAGAIN;
 
-	if (s->job.opts & FAST_OPT_PDMA) {
-		if (va)
-			ret = dx_fast_pdma_sg(ctx->binding, s->window, ctx, ep, va, len, write, x);
-		else
-			ret = dx_fast_pdma_start(ctx->binding, s->window, ep,
-						 PAGE_SIZE + gap, len, write, x);
-	}
+	if (va && (s->job.opts & FAST_OPT_PSG))
+		ret = dx_fast_pdma_sg(ctx->binding, s->window, ctx, ep, va, len, write, x);
+	else if (!va && (s->job.opts & FAST_OPT_PDMA))
+		ret = dx_fast_pdma_start(ctx->binding, s->window, ep,
+					 PAGE_SIZE + gap, len, write, x);
 	if (ret == -EAGAIN)
 		return dx_fast_transfer(ctx->binding, s->window, ctx, ep, va,
 					PAGE_SIZE + gap, len, write, p->spin_us);
@@ -1171,8 +1172,10 @@ static long fast_command(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned l
 		return copy_to_user((void __user *)arg, &caps, sizeof(caps)) ? -EFAULT : 0;
 	}
 	if (cmd == DXRT_IOCTL_FAST_CAPS_V2) {
+		/* DX_FAST_SG is reported only while fast_opt enables it. */
 		struct dx_fast_caps_v2 ext = { DX_FAST_EXT_VERSION,
-			DX_FAST_ASYNC | DX_FAST_SG | DX_FAST_CHAIN, DX_FAST_MAP,
+			DX_FAST_ASYNC | DX_FAST_CHAIN |
+			(READ_ONCE(fast_opt) & FAST_OPT_PSG ? DX_FAST_SG : 0), DX_FAST_MAP,
 			DX_FAST_SG_BYTES, DX_FAST_SG_BLOCKS, DX_FAST_CHAIN_MAX };
 
 		if (!ctx->fast_info.mem_size)

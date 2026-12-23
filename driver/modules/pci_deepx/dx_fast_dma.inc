@@ -18,6 +18,10 @@ static uint fast_sg_max_blocks = 32;
 module_param(fast_sg_max_blocks, uint, 0644);
 MODULE_PARM_DESC(fast_sg_max_blocks, "Max coalesced SG blocks for polled eDMA before dmaengine fallback");
 
+/* Upper bound of one polled SG block, merged or split. Each block is one
+ * doorbell with a deadline check between blocks. */
+#define DX_FAST_SG_SEG		(1U << 20)
+
 /* The RT file owns this window. File-backed VMAs retain the file reference.
  * Never rediscover a device by minor when dropping a detached window.
  */
@@ -65,7 +69,10 @@ struct dx_fast_window *dx_fast_window_map(struct dw_edma *dw,
 		return ERR_PTR(-ENOMEM);
 	w->dev = get_device(dev);
 	w->bytes = size;
-	w->cpu = dma_alloc_coherent(dev, size, &w->dma, GFP_KERNEL | __GFP_NOWARN);
+	/* Above the ABI 3 size, fail fast instead of compacting for an
+	 * order-10 block; userspace retries with a smaller window. */
+	w->cpu = dma_alloc_coherent(dev, size, &w->dma, GFP_KERNEL | __GFP_NOWARN |
+				    (size > DX_FAST_MAP_V3 ? __GFP_NORETRY : 0));
 	if (!w->cpu) {
 		dx_fast_window_free(w);
 		return ERR_PTR(-ENOMEM);
@@ -238,7 +245,7 @@ int dx_fast_pdma_sg(struct dw_edma *dw, struct dx_fast_window *w, void *owner,
 		    u64 ep, u64 va, u32 len, bool write, struct dx_fast_xfer *x)
 {
 	const u64 boundary = dma_get_seg_boundary(w->dev);
-	const u32 max_seg = dma_get_max_seg_size(w->dev);
+	const u32 max_seg = min_t(u32, dma_get_max_seg_size(w->dev), DX_FAST_SG_SEG);
 	const u32 block_cap = min_t(u32, READ_ONCE(fast_sg_max_blocks), DX_FAST_SG_BLOCKS);
 	struct dx_fast_block *block = NULL;
 	struct sg_table table;
@@ -260,19 +267,32 @@ int dx_fast_pdma_sg(struct dw_edma *dw, struct dx_fast_window *w, void *owner,
 		if (!bytes || bytes > left || addr > U64_MAX - bytes)
 			goto put;
 		left -= bytes;
-		if (block && block->host + block->len == addr &&
-		    block->len + bytes <= max_seg &&
-		    !((block->host ^ (addr + bytes - 1)) & ~boundary)) {
-			block->len += bytes;
-			continue;
+		while (bytes) {
+			u32 piece;
+
+			if (block && block->host + block->len == addr &&
+			    block->len < max_seg) {
+				piece = min(bytes, max_seg - block->len);
+				if (!((block->host ^ (addr + piece - 1)) & ~boundary)) {
+					block->len += piece;
+					addr += piece;
+					bytes -= piece;
+					continue;
+				}
+			}
+			if (n == block_cap) {
+				ret = -EAGAIN;
+				goto put;
+			}
+			/* A mapped entry already respects the boundary; split
+			 * one larger than a block at block size. */
+			piece = min(bytes, max_seg);
+			block = &w->blocks[n++];
+			block->host = addr;
+			block->len = piece;
+			addr += piece;
+			bytes -= piece;
 		}
-		if (n == block_cap) {
-			ret = -EAGAIN;
-			goto put;
-		}
-		block = &w->blocks[n++];
-		block->host = addr;
-		block->len = bytes;
 	}
 	if (left || !n)
 		goto put;
