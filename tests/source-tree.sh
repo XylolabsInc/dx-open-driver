@@ -35,7 +35,7 @@ done
 PATH="$tmp/bin:$PATH" bash "$tmp/repo/driver/prepare.sh" "$tmp/out"
 for f in dkms.conf release.ver LICENSE COPYING NOTICE; do [[ -f $tmp/out/$f ]] || fail "prepare.sh left out $f"; done
 for f in "${built[@]}"; do [[ ! -e $tmp/out/modules/rt/$f ]] || fail "prepare.sh copied $f"; done
-for f in $(cd "$here/driver/modules" && find . -name '*.[ch]' ! -name '*.mod.c' -o -name '*.inc' -o -name Kbuild -o -name Makefile -o -name '*.mk'); do
+for f in $(cd "$here/driver/modules" && find . -name '*.[ch]' ! -name '*.mod.c' -o -name '*.inc' -o -name Kbuild -o -name Makefile -o -name '*.mk' -o -name '*.ver'); do
     cmp -s "$here/driver/modules/$f" "$tmp/out/modules/$f" || fail "prepare.sh changed or left out $f"
 done
 echo "ok prepare"
