@@ -543,9 +543,8 @@ static int fast_lock(struct dxrt_file_ctx *ctx, dxrt_queue_t __iomem *q, u32 que
 	}
 	dx_ft_stamp(dev, DX_FT_SUB_FULL);
 	dxrt_lock_queue(q);
-	ret = dx_fast_notify(ctx->binding, queue, 1);
-	if (ret)
-		return ret;
+	if (dx_fast_notify(ctx->binding, queue, 1))
+		return -ENODEV;	/* not ready (teardown): no doorbell was rung */
 	dx_ft_stamp(dev, DX_FT_SUB_LOCKBELL);
 	ret = fast_poll_word(&q->flag, 1, true, opts & FAST_OPT_SUBMIT);
 	dx_ft_stamp(dev, DX_FT_SUB_LOCKED);
@@ -1191,11 +1190,13 @@ static long fast_command(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned l
 		return copy_to_user((void __user *)arg, &caps, sizeof(caps)) ? -EFAULT : 0;
 	}
 	if (cmd == DXRT_IOCTL_FAST_CAPS_V2) {
-		/* DX_FAST_SG is reported only while fast_opt enables it. */
+		/* DX_FAST_SG is reported only while fast_opt enables it and
+		 * dx_dma fast_sg_max_blocks allows at least one block. */
+		u32 blocks = dx_fast_sg_blocks();
 		struct dx_fast_caps_v2 ext = { DX_FAST_EXT_VERSION,
 			DX_FAST_ASYNC | DX_FAST_CHAIN |
-			(READ_ONCE(fast_opt) & FAST_OPT_PSG ? DX_FAST_SG : 0), DX_FAST_MAP,
-			DX_FAST_SG_BYTES, DX_FAST_SG_BLOCKS, DX_FAST_CHAIN_MAX };
+			((READ_ONCE(fast_opt) & FAST_OPT_PSG) && blocks ? DX_FAST_SG : 0),
+			DX_FAST_MAP, DX_FAST_SG_BYTES, blocks, DX_FAST_CHAIN_MAX };
 
 		if (!ctx->fast_info.mem_size)
 			return -EOPNOTSUPP;

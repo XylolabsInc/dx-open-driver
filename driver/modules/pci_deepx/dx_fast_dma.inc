@@ -18,6 +18,13 @@ static uint fast_sg_max_blocks = 32;
 module_param(fast_sg_max_blocks, uint, 0644);
 MODULE_PARM_DESC(fast_sg_max_blocks, "Max coalesced SG blocks for polled eDMA before dmaengine fallback");
 
+/* Effective polled SG block limit, as FAST_CAPS_V2 reports it. */
+u32 dx_fast_sg_blocks(void)
+{
+	return min_t(u32, READ_ONCE(fast_sg_max_blocks), DX_FAST_SG_BLOCKS);
+}
+EXPORT_SYMBOL_GPL(dx_fast_sg_blocks);
+
 /* Upper bound of one polled SG block, merged or split. Each block is one
  * doorbell with a deadline check between blocks. */
 #define DX_FAST_SG_SEG		(1U << 20)

@@ -65,6 +65,7 @@ struct dx_fast_window *dx_fast_window_map(struct dw_edma *dw,
                                          struct vm_area_struct *vma, void **cpu);
 void dx_fast_window_free(struct dx_fast_window *w);
 long dx_fast_quiesce_seq(struct dw_edma *dw);
+u32 dx_fast_sg_blocks(void);
 void dx_fast_window_retire(struct dw_edma *dw, struct dx_fast_window *w,
 			   bool unsafe, long seq);
 void dx_fast_quiesced(struct dw_edma *dw, long seq);

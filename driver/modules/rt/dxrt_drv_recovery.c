@@ -681,6 +681,23 @@ static void dxrt_watch_late_ready(struct dxdev *dev, int epoch, bool need_drop)
 /* Recovery readiness probe                                           */
 /* ------------------------------------------------------------------ */
 
+/* A fast session's owed enqueue ACKs belong to queues the firmware has
+ * since reset. The link-down callback runs under RCU and cannot take the
+ * queue mutexes, so clear them here, before the device is READY again.
+ */
+static void dxrt_forget_fast_acks(struct dxdev *dev)
+{
+    mutex_lock(&dev->request_queue_mutex);
+    dev->fast_ack_due[DX_NORMAL_QUEUE0] = false;
+    mutex_unlock(&dev->request_queue_mutex);
+    mutex_lock(&dev->request_queue1_mutex);
+    dev->fast_ack_due[DX_NORMAL_QUEUE1] = false;
+    mutex_unlock(&dev->request_queue1_mutex);
+    mutex_lock(&dev->request_queue2_mutex);
+    dev->fast_ack_due[DX_NORMAL_QUEUE2] = false;
+    mutex_unlock(&dev->request_queue2_mutex);
+}
+
 void dxrt_recovery_ready_work_fn(struct work_struct *work)
 {
     struct dxdev *dev = container_of(to_delayed_work(work),
@@ -793,6 +810,7 @@ void dxrt_recovery_ready_work_fn(struct work_struct *work)
     atomic_inc(&dev->recovery_count);
     WRITE_ONCE(dev->last_recovery_jiffies, (u64)jiffies);
 
+    dxrt_forget_fast_acks(dev);
     atomic_set(&dev->recovering, 0);
     smp_mb();
     atomic_set(&dev->dev_state, DXRT_STATE_READY);

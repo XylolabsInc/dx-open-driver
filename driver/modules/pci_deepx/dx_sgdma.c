@@ -592,10 +592,16 @@ int dx_pcie_reset_dma_channels(int dev_id)
 	/* Anything abandoned before this point is covered by this attempt. */
 	seq = atomic_long_inc_return(&dw->fast_qs_started);
 	if (dw->ref_count == 0) {
-		bool stuck = false;
+		bool stuck = false, unread = false;
 
 		for (i = 0; i < dw->wr_ch_cnt + dw->rd_ch_cnt; i++) {
-			u32 cs = dw_edma_v0_core_ch_status_raw(&dw->chan[i]);
+			u32 cs;
+
+			/* All ones reads as CS 3; never take it as idle. */
+			if (dw_edma_v0_core_ch_status_checked(&dw->chan[i], &cs)) {
+				unread = true;
+				continue;
+			}
 			if (cs == 1 || cs == 2) {
 				pr_warn("[%s] dev %d CH%d stuck (CS=%u) with ref_count=0\n",
 					__func__, dev_id, i, cs);
@@ -607,7 +613,8 @@ int dx_pcie_reset_dma_channels(int dev_id)
 				__func__, dev_id);
 			/* No channel allocated and none running: nothing can
 			 * still write to abandoned buffers. */
-			dx_fast_quiesced(dw, seq);
+			if (!unread)
+				dx_fast_quiesced(dw, seq);
 			mutex_unlock(&dw->wr_lock);
 			return 0;
 		}
@@ -724,7 +731,12 @@ int dx_pcie_reset_dma_channels(int dev_id)
 		bool needs_sbr = false;
 
 		for (i = 0; i < dw->wr_ch_cnt + dw->rd_ch_cnt; i++) {
-			u32 cs = dw_edma_v0_core_ch_status_raw(&dw->chan[i]);
+			u32 cs;
+
+			if (dw_edma_v0_core_ch_status_checked(&dw->chan[i], &cs)) {
+				quiet = false;	/* unreadable, as upstream: no SBR */
+				continue;
+			}
 			if (cs == 1 || cs == 2) {
 				pr_warn("[%s] dev %d CH%d still stuck (CS=%u) after terminate\n",
 					__func__, dev_id, i, cs);
