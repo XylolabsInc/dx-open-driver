@@ -15,6 +15,7 @@
 #include <linux/errno.h>
 #include <linux/pci.h>
 #include <linux/cdev.h>
+#include <linux/kref.h>
 
 #include "dw-edma-core.h"
 
@@ -76,13 +77,14 @@ struct dx_dma_cdev {
 	bool cdev_added;
 	unsigned long base;		/* bar access offset */
 	struct dx_dma_user_irq *user_irq;	/* IRQ value, if needed */
-	struct device *sys_device;	/* sysfs device */
+	struct device node;
 	spinlock_t lock;
 	int f_count;			/* file open count */
 };
 
 /* PCIe device specific book-keeping */
 struct dx_dma_pci_dev {
+	struct kref lifetime;
 	unsigned long magic;		/* structure ID for sanity checks */
 	struct pci_dev *pdev;		/* pci device struct from probe() */
 	struct dw_edma *dw;
@@ -124,6 +126,7 @@ struct cdev_async_io {
 	int err_cnt;
 };
 
+struct dw_edma *dx_cdev_begin(struct dx_dma_cdev *xcdev);
 int char_open(struct inode *inode, struct file *file);
 int char_close(struct inode *inode, struct file *file);
 int dx_cdev_check(const char *fname, struct dx_dma_cdev *xcdev, bool check_engine);

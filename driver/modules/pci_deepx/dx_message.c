@@ -546,6 +546,8 @@ static uint32_t dx_pcie_is_notify_enable(struct dx_pcie_msg *dx_msg)
 	uint32_t ret = 0, retry = 0;
 	while (retry++ < 1000) {
 		ret = readl(dx_notify_addr(dx_msg, EP_IRQ_MSG_EN_OFFSET));
+		if (ret == U32_MAX)
+			return 0;
 		if (ret)
 			break;
 		udelay(10);
@@ -561,7 +563,9 @@ void dx_pcie_notify_msg_to_device(u32 dev_id)
 		return;
 	dx_msg = dw->dx_msg;
 
-	if(dx_pcie_is_notify_enable(dx_msg)) {
+	if (READ_ONCE(dw->shutting_down) || pci_channel_offline(dw->pdev))
+		return;
+	if (dx_pcie_is_notify_enable(dx_msg) && !pci_channel_offline(dw->pdev)) {
 		if(dw->dx_ver == 3) {
 			writel(1, dx_notify_addr(dx_msg, EP_IRQ_MSG_OFFSET));
 		}
@@ -636,7 +640,7 @@ int dx_pcie_notify_req_to_device(u32 dev_id, u32 queue, u8 lock)
 	struct dx_pcie_msg *dx_msg;
 	int ret = 0;
 
-	if (!dw)
+	if (!dw || !dx_pcie_ready(dw))
 		return -ENODEV;
 	dx_msg = dw->dx_msg;
 

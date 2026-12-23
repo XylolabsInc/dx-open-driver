@@ -19,6 +19,7 @@
 #include "dw-edma-core.h"
 #include "dw-edma-thread.h"
 #include "dx_util.h"
+#include "dx_pcie_api.h"
 
 #define REGS_ADDR(name) \
 	((void __force *)&regs->name)
@@ -45,22 +46,22 @@
 #define CHANNEL_STR				"channel"
 #define REGISTERS_STR				"registers"
 
-static struct dw_edma				*dw;
-static struct dw_edma_v0_regs			__iomem *regs;
-
-static struct {
-	void					__iomem *start;
-	void					__iomem *end;
-} lim[2][EDMA_V0_MAX_NR_CH];
-
 struct debugfs_entries {
 	const char				*name;
-	dma_addr_t				*reg;
+	void __iomem *reg;
+	struct dw_edma *dw;
 };
 
 static int dw_edma_debugfs_u32_get(void *data, u64 *val)
 {
-	void __iomem *reg = (void __force __iomem *)data;
+	struct debugfs_entries *entry = data;
+	struct dw_edma *dw = entry->dw;
+	struct dw_edma_v0_regs __iomem *regs = dw->rg_region.vaddr;
+	void __iomem *reg = entry->reg;
+
+	if (!dx_pcie_ready(dw))
+		return -ENODEV;
+
 	if (dw->mf == DX_DMA_MF_EDMA_LEGACY &&
 	    reg >= (void __iomem *)&regs->type.legacy.ch) {
 		void __iomem *ptr = &regs->type.legacy.ch;
@@ -69,14 +70,16 @@ static int dw_edma_debugfs_u32_get(void *data, u64 *val)
 		u16 ch;
 
 		for (ch = 0; ch < dw->wr_ch_cnt; ch++)
-			if (lim[0][ch].start >= reg && reg < lim[0][ch].end) {
-				ptr += (reg - lim[0][ch].start);
+			if (reg >= (void __iomem *)&regs->type.unroll.ch[ch].wr &&
+			    reg < (void __iomem *)&regs->type.unroll.ch[ch].padding_1[0]) {
+				ptr += (reg - (void __iomem *)&regs->type.unroll.ch[ch].wr);
 				goto legacy_sel_wr;
 			}
 
 		for (ch = 0; ch < dw->rd_ch_cnt; ch++)
-			if (lim[1][ch].start >= reg && reg < lim[1][ch].end) {
-				ptr += (reg - lim[1][ch].start);
+			if (reg >= (void __iomem *)&regs->type.unroll.ch[ch].rd &&
+			    reg < (void __iomem *)&regs->type.unroll.ch[ch].padding_2[0]) {
+				ptr += (reg - (void __iomem *)&regs->type.unroll.ch[ch].rd);
 				goto legacy_sel_rd;
 			}
 
@@ -100,19 +103,25 @@ legacy_sel_wr:
 }
 DEFINE_DEBUGFS_ATTRIBUTE(fops_x32, dw_edma_debugfs_u32_get, NULL, "0x%08llx\n");
 
-static void dw_edma_debugfs_create_x32(const struct debugfs_entries entries[],
+static void dw_edma_debugfs_create_x32(struct dw_edma *dw,
+				       const struct debugfs_entries *entries,
 				       int nr_entries, struct dentry *dir)
 {
+	struct debugfs_entries *files;
 	int i;
 
+	files = devm_kmemdup(&dw->pdev->dev, entries,
+			    sizeof(*files) * nr_entries, GFP_KERNEL);
+	if (!files)
+		return;
 	for (i = 0; i < nr_entries; i++) {
-		if (!debugfs_create_file_unsafe(entries[i].name, 0444, dir,
-						entries[i].reg,	&fops_x32))
-			break;
+		files[i].dw = dw;
+		debugfs_create_file(files[i].name, 0444, dir, &files[i], &fops_x32);
 	}
 }
 
-static void dw_edma_debugfs_regs_ch(struct dw_edma_v0_ch_regs __iomem *regs,
+static void dw_edma_debugfs_regs_ch(struct dw_edma *dw,
+				    struct dw_edma_v0_ch_regs __iomem *regs,
 				    struct dentry *dir)
 {
 	int nr_entries;
@@ -129,11 +138,12 @@ static void dw_edma_debugfs_regs_ch(struct dw_edma_v0_ch_regs __iomem *regs,
 	};
 
 	nr_entries = ARRAY_SIZE(debugfs_regs);
-	dw_edma_debugfs_create_x32(debugfs_regs, nr_entries, dir);
+	dw_edma_debugfs_create_x32(dw, debugfs_regs, nr_entries, dir);
 }
 
-static void dw_edma_debugfs_regs_wr(struct dentry *dir)
+static void dw_edma_debugfs_regs_wr(struct dw_edma *dw, struct dentry *dir)
 {
+	struct dw_edma_v0_regs __iomem *regs = dw->rg_region.vaddr;
 	const struct debugfs_entries debugfs_regs[] = {
 		/* eDMA global registers */
 		WR_REGISTER(engine_en),
@@ -178,11 +188,11 @@ static void dw_edma_debugfs_regs_wr(struct dentry *dir)
 		return;
 
 	nr_entries = ARRAY_SIZE(debugfs_regs);
-	dw_edma_debugfs_create_x32(debugfs_regs, nr_entries, regs_dir);
+	dw_edma_debugfs_create_x32(dw, debugfs_regs, nr_entries, regs_dir);
 
 	if (dw->mf == DX_DMA_MF_HDMA_COMPAT) {
 		nr_entries = ARRAY_SIZE(debugfs_unroll_regs);
-		dw_edma_debugfs_create_x32(debugfs_unroll_regs, nr_entries,
+		dw_edma_debugfs_create_x32(dw, debugfs_unroll_regs, nr_entries,
 					   regs_dir);
 	}
 
@@ -193,15 +203,13 @@ static void dw_edma_debugfs_regs_wr(struct dentry *dir)
 		if (!ch_dir)
 			return;
 
-		dw_edma_debugfs_regs_ch(&regs->type.unroll.ch[i].wr, ch_dir);
-
-		lim[0][i].start = &regs->type.unroll.ch[i].wr;
-		lim[0][i].end = &regs->type.unroll.ch[i].padding_1[0];
+		dw_edma_debugfs_regs_ch(dw, &regs->type.unroll.ch[i].wr, ch_dir);
 	}
 }
 
-static void dw_edma_debugfs_regs_rd(struct dentry *dir)
+static void dw_edma_debugfs_regs_rd(struct dw_edma *dw, struct dentry *dir)
 {
+	struct dw_edma_v0_regs __iomem *regs = dw->rg_region.vaddr;
 	const struct debugfs_entries debugfs_regs[] = {
 		/* eDMA global registers */
 		RD_REGISTER(engine_en),
@@ -247,11 +255,11 @@ static void dw_edma_debugfs_regs_rd(struct dentry *dir)
 		return;
 
 	nr_entries = ARRAY_SIZE(debugfs_regs);
-	dw_edma_debugfs_create_x32(debugfs_regs, nr_entries, regs_dir);
+	dw_edma_debugfs_create_x32(dw, debugfs_regs, nr_entries, regs_dir);
 
 	if (dw->mf == DX_DMA_MF_HDMA_COMPAT) {
 		nr_entries = ARRAY_SIZE(debugfs_unroll_regs);
-		dw_edma_debugfs_create_x32(debugfs_unroll_regs, nr_entries,
+		dw_edma_debugfs_create_x32(dw, debugfs_unroll_regs, nr_entries,
 					   regs_dir);
 	}
 
@@ -262,15 +270,13 @@ static void dw_edma_debugfs_regs_rd(struct dentry *dir)
 		if (!ch_dir)
 			return;
 
-		dw_edma_debugfs_regs_ch(&regs->type.unroll.ch[i].rd, ch_dir);
-
-		lim[1][i].start = &regs->type.unroll.ch[i].rd;
-		lim[1][i].end = &regs->type.unroll.ch[i].padding_2[0];
+		dw_edma_debugfs_regs_ch(dw, &regs->type.unroll.ch[i].rd, ch_dir);
 	}
 }
 
-static void dw_edma_debugfs_regs(void)
+static void dw_edma_debugfs_regs(struct dw_edma *dw)
 {
+	struct dw_edma_v0_regs __iomem *regs = dw->rg_region.vaddr;
 	const struct debugfs_entries debugfs_regs[] = {
 		REGISTER(ctrl_data_arb_prior),
 		REGISTER(ctrl),
@@ -283,10 +289,10 @@ static void dw_edma_debugfs_regs(void)
 		return;
 
 	nr_entries = ARRAY_SIZE(debugfs_regs);
-	dw_edma_debugfs_create_x32(debugfs_regs, nr_entries, regs_dir);
+	dw_edma_debugfs_create_x32(dw, debugfs_regs, nr_entries, regs_dir);
 
-	dw_edma_debugfs_regs_wr(regs_dir);
-	dw_edma_debugfs_regs_rd(regs_dir);
+	dw_edma_debugfs_regs_wr(dw, regs_dir);
+	dw_edma_debugfs_regs_rd(dw, regs_dir);
 }
 
 static int dx_pcie_bandwidth_show(struct seq_file *s, void *unused)
@@ -334,12 +340,12 @@ static const struct file_operations dx_pcie_clear_bandwidth_fops = {
 
 void dw_edma_v0_debugfs_on(struct dw_edma_chip *chip)
 {
-	dw = chip->dw;
+	struct dw_edma *dw = chip->dw;
+
 	if (!dw)
 		return;
 
-	regs = dw->rg_region.vaddr;
-	if (!regs)
+	if (!dw->rg_region.vaddr)
 		return;
 
 	dw->debugfs = debugfs_create_dir(dw->name, NULL);
@@ -350,7 +356,7 @@ void dw_edma_v0_debugfs_on(struct dw_edma_chip *chip)
 	debugfs_create_u16("wr_ch_cnt", 0444, dw->debugfs, &dw->wr_ch_cnt);
 	debugfs_create_u16("rd_ch_cnt", 0444, dw->debugfs, &dw->rd_ch_cnt);
 
-	dw_edma_debugfs_regs();
+	dw_edma_debugfs_regs(dw);
 
 	/* bandwidth */
 	debugfs_create_file("bandwidth", 0444, dw->debugfs, NULL, &dx_pcie_bandwidth_fops);
@@ -359,7 +365,8 @@ void dw_edma_v0_debugfs_on(struct dw_edma_chip *chip)
 
 void dw_edma_v0_debugfs_off(struct dw_edma_chip *chip)
 {
-	dw = chip->dw;
+	struct dw_edma *dw = chip->dw;
+
 	if (!dw)
 		return;
 

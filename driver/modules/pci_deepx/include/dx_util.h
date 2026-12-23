@@ -64,6 +64,9 @@ typedef struct dx_pcie_profiler_t {
 extern dx_pcie_profiler_t g_pcie_prof[16][4][2][PCIE_PERF_MAX_T];
 extern bool g_perf_enabled;
 
+void dx_dev_publish(struct dw_edma *dw);
+void dx_dev_unpublish(struct dw_edma *dw);
+/* Borrowed only inside an I/O scope, lifecycle callback or IRQ. */
 extern struct dw_edma *dx_dev_list_get(int dev_id);
 
 extern char *show_pcie_profile(void);

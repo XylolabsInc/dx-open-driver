@@ -365,15 +365,20 @@ static int link_health_count_device(struct device *dev, void *data)
 {
 	struct link_health_summary *summary = data;
 	struct pci_dev *pdev = to_pci_dev(dev);
-	struct dw_edma_chip *chip = pci_get_drvdata(pdev);
+	struct dw_edma_chip *chip;
+
+	device_lock(dev);
+	chip = pci_get_drvdata(pdev);
 
 	if (!chip || !chip->dw)
-		return 0;
+		goto out;
 
 	summary->devices++;
 	if (dx_link_health_is_enabled(chip->dw))
 		summary->enabled++;
 
+out:
+	device_unlock(dev);
 	return 0;
 }
 
@@ -381,12 +386,17 @@ static int link_health_apply_device(struct device *dev, void *data)
 {
 	bool enable = *(bool *)data;
 	struct pci_dev *pdev = to_pci_dev(dev);
-	struct dw_edma_chip *chip = pci_get_drvdata(pdev);
+	struct dw_edma_chip *chip;
+
+	device_lock(dev);
+	chip = pci_get_drvdata(pdev);
 
 	if (!chip || !chip->dw)
-		return 0;
+		goto out;
 
 	dx_link_health_set_enabled(chip->dw, enable);
+out:
+	device_unlock(dev);
 	return 0;
 }
 

@@ -49,17 +49,22 @@ static atomic_t g_link_health_default_enabled = ATOMIC_INIT(1);
 enum dx_link_state dx_pcie_check_link_health(struct dw_edma *dw)
 {
 	struct pci_dev *pdev = dw->pdev;
+	struct pci_dev *bridge;
 	u16 vendor, linkstat;
+	u32 cap;
 	int ret;
+
+	if (pci_dev_is_disconnected(pdev) || pci_channel_offline(pdev))
+		return DX_LINK_DOWN;
 
 	/* Signal 1: PCI config read — returns error if link is down */
 	ret = pci_read_config_word(pdev, PCI_VENDOR_ID, &vendor);
-	if (ret != PCIBIOS_SUCCESSFUL || vendor == (u16)~0)
+	if (ret != PCIBIOS_SUCCESSFUL || vendor != pdev->vendor)
 		return DX_LINK_DOWN;
 
 	/* Signal 2: Link status — speed and width */
 	ret = pcie_capability_read_word(pdev, PCI_EXP_LNKSTA, &linkstat);
-	if (ret != PCIBIOS_SUCCESSFUL)
+	if (ret != PCIBIOS_SUCCESSFUL || linkstat == U16_MAX)
 		return DX_LINK_DOWN;
 
 	{
@@ -72,18 +77,29 @@ enum dx_link_state dx_pcie_check_link_health(struct dw_edma *dw)
 			return DX_LINK_DOWN;
 	}
 
-	/* Signal 3: DLLLA (Data Link Layer Link Active).
-	 * DLLLA is an optional PCIe capability — some host Root Ports or
-	 * pre-silicon platforms report it as 0 even when the link is fully
-	 * functional.  Treating DLLLA=0 as DEGRADED causes spurious warnings
-	 * and, worse, makes dx_pcie_validate_link() return 1 after every
-	 * AER/reset recovery — which in turn lets dx_dma_full_reinit fire
-	 * LINK_EV_UP with link_state=DEGRADED, clobbering dev->mem_addr
-	 * in the RT module.  Since speed/width already passed, we trust
-	 * those signals and ignore DLLLA. */
-	(void)linkstat; /* DLLLA intentionally not consulted */
+	/* Link Active reporting is optional on the port facing the endpoint. */
+	bridge = pci_upstream_bridge(pdev);
+	if (bridge && pci_is_pcie(bridge)) {
+		if (pci_dev_is_disconnected(bridge) ||
+		    pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &cap) ||
+		    cap == U32_MAX)
+			return DX_LINK_DOWN;
+		if ((cap & PCI_EXP_LNKCAP_DLLLARC) &&
+		    (pcie_capability_read_word(bridge, PCI_EXP_LNKSTA, &linkstat) ||
+		     linkstat == U16_MAX || !(linkstat & PCI_EXP_LNKSTA_DLLLA)))
+			return DX_LINK_DOWN;
+	}
 
 	return DX_LINK_UP;
+}
+
+bool dx_pcie_mmio_safe(struct dw_edma *dw)
+{
+	u16 cmd;
+
+	return dx_pcie_check_link_health(dw) == DX_LINK_UP &&
+	       !pci_read_config_word(dw->pdev, PCI_COMMAND, &cmd) &&
+	       cmd != U16_MAX && (cmd & PCI_COMMAND_MEMORY);
 }
 
 /*
@@ -224,9 +240,6 @@ int dx_dma_full_reinit(struct dw_edma *dw)
 		return ret;
 	}
 
-	/* Trigger dxrt module re-init on next ioctl */
-	dx_pcie_set_init_completed(dw->idx);
-
 	/* Post-link validation */
 	ret = dx_pcie_validate_link(dw);
 	if (ret < 0) {
@@ -234,12 +247,11 @@ int dx_dma_full_reinit(struct dw_edma *dw)
 		atomic_set(&dw->link_state, DX_LINK_DOWN);
 		return -ETIMEDOUT;
 	}
-	if (ret == 1) {
-		pci_warn(pdev, "full reinit: link degraded (speed/width below expected)\n");
-		atomic_set(&dw->link_state, DX_LINK_DEGRADED);
-	} else {
-		atomic_set(&dw->link_state, DX_LINK_UP);
+	if (dw->resume_handshake) {
+		dx_pcie_send_stable_check(dw->idx);
+		dw->resume_handshake = false;
 	}
+	dx_pcie_set_init_completed(dw->idx);
 
 	/* Clear hw_err on all channels */
 	for (i = 0; i < dw->wr_ch_cnt + dw->rd_ch_cnt; i++) {
@@ -258,14 +270,14 @@ int dx_dma_full_reinit(struct dw_edma *dw)
 
 	/* Transition to LIVE */
 	atomic_set(&dw->dev_state, DX_DEV_LIVE);
+	atomic_set(&dw->link_state, ret ? DX_LINK_DEGRADED : DX_LINK_UP);
 
 	pci_info(pdev, "full reinit: done (link_state=%d)\n",
 		 atomic_read(&dw->link_state));
 
-	/* Notify RT module so it can clear dev->recovering, clear stale
-	 * response queues, reset response_pending, and wake any waiters
-	 * still blocked on response_wq so they can see recovering==0. */
-	dx_pcie_notify_link_event(dw->idx, DX_PCIE_LINK_EV_UP);
+	/* PM/AER callbacks must unpause before the RT readiness worker runs. */
+	if (!atomic_read(&dw->background_recovery_paused))
+		dx_pcie_notify_link_event(dw->idx, DX_PCIE_LINK_EV_UP);
 
 	return 0;
 }
@@ -434,7 +446,7 @@ static void dx_link_health_work_fn(struct work_struct *work)
 
 			pci_info(dw->pdev,
 				 "health: link restored, scheduling recovery\n");
-			schedule_work(&dw->recovery_work);
+			queue_work(system_freezable_power_efficient_wq, &dw->recovery_work);
 		} else {
 			dw->health_fail_count = 0;
 			if (ls == DX_LINK_DEGRADED &&
@@ -465,7 +477,7 @@ static void dx_link_health_work_fn(struct work_struct *work)
 				pci_info(dw->pdev,
 					 "health: endpoint config reset detected (link up), scheduling reinit\n");
 				dx_dma_quiesce_for_link_down(dw);
-				schedule_work(&dw->recovery_work);
+				queue_work(system_freezable_power_efficient_wq, &dw->recovery_work);
 			}
 		}
 		break;
@@ -476,7 +488,7 @@ static void dx_link_health_work_fn(struct work_struct *work)
 
 	/* Reschedule unless teardown/reset or sysfs disable blocked work. */
 	if (!dx_dma_background_recovery_blocked(dw))
-		schedule_delayed_work(&dw->health_work,
+		queue_delayed_work(system_freezable_power_efficient_wq, &dw->health_work,
 				      msecs_to_jiffies(DX_HEALTH_INTERVAL_MS));
 }
 
@@ -499,7 +511,7 @@ void dx_link_health_init(struct dw_edma *dw)
 	dw->last_recovery_jiffies = 0;
 	dw->recovery_count_in_window = 0;
 	dw->recovery_window_start = jiffies;
-	dw->rate_limit_cooldown_until = 0;
+	dw->rate_limit_cooldown_until = jiffies;
 	INIT_DELAYED_WORK(&dw->health_work, dx_link_health_work_fn);
 	INIT_WORK(&dw->recovery_work, dx_dma_recovery_work_fn);
 }
@@ -507,18 +519,23 @@ void dx_link_health_init(struct dw_edma *dw)
 /*
  * dx_link_health_start - Start periodic health monitoring
  *
- * Called after probe completes and device is LIVE.
+ * Preserve the DOWN edge after failed PM, AER or function reset recovery.
  */
 void dx_link_health_start(struct dw_edma *dw)
 {
-	atomic_set(&dw->link_state, DX_LINK_UP);
+	bool live = atomic_read(&dw->dev_state) == DX_DEV_LIVE;
+
+	atomic_set(&dw->link_state, live ? DX_LINK_UP : DX_LINK_DOWN);
 	atomic_set(&dw->background_recovery_paused, 0);
+	/* Also refresh a resident RT module after a new binding at this ID. */
+	if (live)
+		dx_pcie_notify_link_event(dw->idx, DX_PCIE_LINK_EV_UP);
 	if (!atomic_read(&dw->link_health_enabled)) {
 		pci_info(dw->pdev, "link health monitor disabled by sysfs\n");
 		return;
 	}
-	schedule_delayed_work(&dw->health_work,
-			      msecs_to_jiffies(DX_HEALTH_INTERVAL_MS));
+	queue_delayed_work(system_freezable_power_efficient_wq, &dw->health_work,
+			   live ? msecs_to_jiffies(DX_HEALTH_INTERVAL_MS) : 0);
 	pci_info(dw->pdev, "link health monitor started (interval=%dms)\n",
 		 DX_HEALTH_INTERVAL_MS);
 }
@@ -544,7 +561,7 @@ void dx_link_health_set_enabled(struct dw_edma *dw, bool enable)
 		dw->health_fail_count = 0;
 		if (atomic_read(&dw->dev_state) != DX_DEV_REMOVING &&
 		    !atomic_read(&dw->background_recovery_paused)) {
-			schedule_delayed_work(&dw->health_work,
+			queue_delayed_work(system_freezable_power_efficient_wq, &dw->health_work,
 					      msecs_to_jiffies(DX_HEALTH_INTERVAL_MS));
 		}
 		pci_info(dw->pdev, "link health monitor enabled\n");

@@ -23,39 +23,7 @@
 #define xlx_access_ok(X, Y, Z) access_ok(X, Y, Z)
 #endif
 
-#ifndef VM_RESERVED
-	#define VMEM_FLAGS (VM_IO | VM_DONTEXPAND | VM_DONTDUMP)
-#else
-	#define VMEM_FLAGS (VM_IO | VM_RESERVED)
-#endif
-
-static int char_ctrl_open(struct inode *inode, struct file *file)
-{
-	struct dx_dma_cdev *xcdev;
-
-	/* pointer to containing structure of the character device inode */
-	xcdev = container_of(inode->i_cdev, struct dx_dma_cdev, cdev);
-	if (!xcdev)
-		return -1;
-	dbg_sg("[%s] - %s\n", __func__, xcdev->sys_device->kobj.name);
-	/* create a reference to our char device in the opened file */
-	file->private_data = xcdev;
-	return 0;
-}
-
-static int char_ctrl_close(struct inode *inode, struct file *file)
-{
-#ifdef DX_DEBUG_ENABLE
-	struct dx_dma_cdev *xcdev;
-
-	/* pointer to containing structure of the character device inode */
-	xcdev = container_of(inode->i_cdev, struct dx_dma_cdev, cdev);
-	dbg_sg("[%s] - %s\n", __func__, xcdev->sys_device->kobj.name);
-#endif
-	return 0;
-}
-
-static void __iomem *xcdev_get_match_bar_addr(struct dx_dma_cdev *xcdev)
+static void __iomem *xcdev_get_match_bar_addr(struct dx_dma_cdev *xcdev, loff_t pos)
 {
 	struct dw_edma *dw = xcdev->xpdev->dw;
 	void __iomem *bar_addr = NULL;
@@ -63,7 +31,9 @@ static void __iomem *xcdev_get_match_bar_addr(struct dx_dma_cdev *xcdev)
 
 	for (i = 0; i < dw->user_bar_cnt; i++) {
 		if (xcdev->bar == dw->npu_region[i].bar_num) {
-			bar_addr = dw->npu_region[i].vaddr;
+			if (pos < 0 || (u64)pos + sizeof(u32) > dw->npu_region[i].sz)
+				return NULL;
+			bar_addr = dw->npu_region[i].vaddr + pos;
 			break;
 		}
 	}
@@ -76,22 +46,24 @@ static ssize_t char_ctrl_read(struct file *fp, char __user *buf, size_t count,
 		loff_t *pos)
 {
 	struct dx_dma_cdev *xcdev = (struct dx_dma_cdev *)fp->private_data;
+	struct dw_edma *dw __free(dx_pcie_io) = dx_cdev_begin(xcdev);
 	void __iomem *reg;
 	u32 w;
 	int rv;
 
+	if (!dw || !dx_pcie_ready(dw))
+		return -ENODEV;
 	rv = dx_cdev_check(__func__, xcdev, 0);
 	if (rv < 0)
 		return rv;
 
 	/* only 32-bit aligned and 32-bit multiples */
-	if (*pos & 3)
+	if (count < sizeof(w) || (*pos & 3))
 		return -EPROTO;
 	/* first address is BAR base plus file position offset */
-	reg = xcdev_get_match_bar_addr(xcdev);
+	reg = xcdev_get_match_bar_addr(xcdev, *pos);
 	if (!reg)
 		return -EBADSLT;
-	reg += *pos;
 
 	//w = read_register(reg);
 	w = ioread32(reg);
@@ -99,7 +71,7 @@ static ssize_t char_ctrl_read(struct file *fp, char __user *buf, size_t count,
 			__func__, reg, (long)count, (int)*pos, w);
 	rv = copy_to_user(buf, &w, 4);
 	if (rv)
-		pr_info("Copy to userspace failed but continuing\n");
+		return -EFAULT;
 
 	*pos += 4;
 	return 4;
@@ -109,27 +81,31 @@ static ssize_t char_ctrl_write(struct file *file, const char __user *buf,
 			size_t count, loff_t *pos)
 {
 	struct dx_dma_cdev *xcdev = (struct dx_dma_cdev *)file->private_data;
+	struct dw_edma *dw __free(dx_pcie_io) = dx_cdev_begin(xcdev);
 	void __iomem *reg;
 	u32 w;
 	int rv;
 
+	if (!dw || !dx_pcie_ready(dw))
+		return -ENODEV;
 	rv = dx_cdev_check(__func__, xcdev, 0);
 	if (rv < 0)
 		return rv;
 
 	/* only 32-bit aligned and 32-bit multiples */
-	if (*pos & 3)
+	if (count < sizeof(w) || (*pos & 3))
 		return -EPROTO;
 
 	/* first address is BAR base plus file position offset */
-	reg = xcdev_get_match_bar_addr(xcdev);
+	reg = xcdev_get_match_bar_addr(xcdev, *pos);
 	if (!reg)
 		return -EBADSLT;
-	reg += *pos;
 
 	rv = copy_from_user(&w, buf, 4);
 	if (rv)
-		pr_info("copy from user failed %d/4, but continuing.\n", rv);
+		return -EFAULT;
+	if (!dx_pcie_ready(dw))
+		return -ENODEV;
 
 	dbg_sg("%s(0x%08x @%p, count=%ld, pos=%d)\n",
 			__func__, w, reg, (long)count, (int)*pos);
@@ -252,19 +228,17 @@ static long perf_get_ioctl(struct dx_dma_cdev *xcdev, void __user *arg)
 static long char_ctrl_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	struct dx_dma_cdev *xcdev = (struct dx_dma_cdev *)filp->private_data;
-	struct dw_edma *dw = xcdev->xpdev->dw;
+	struct dw_edma *dw __free(dx_pcie_io) = dx_cdev_begin(xcdev);
 	struct dx_dma_ioc_base ioctl_obj;
 	long result = 0;
 	int rv;
 
+	if (!dw || !dx_pcie_ready(dw))
+		return -ENODEV;
 	rv = dx_cdev_check(__func__, xcdev, 0);
 	if (rv < 0)
 		return rv;
 
-	if (!dw) {
-		pr_info("cmd %u, dw NULL.\n", cmd);
-		return -EINVAL;
-	}
 	dbg_sg("cmd 0x%x, dw 0x%p, pdev 0x%p.\n", cmd, dw, dw->pdev);
 
 	if (_IOC_TYPE(cmd) != DX_DMA_IOC_MAGIC) {
@@ -318,81 +292,13 @@ static long char_ctrl_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 	return 0;
 }
 
-/* maps the PCIe BAR into user space for memory-like access using mmap() */
-static int bridge_mmap(struct file *file, struct vm_area_struct *vma)
-{
-	struct dx_dma_cdev *xcdev = (struct dx_dma_cdev *)file->private_data;
-	struct dw_edma *dw = xcdev->xpdev->dw;
-	unsigned long off;
-	unsigned long phys;
-	unsigned long vsize;
-	unsigned long psize;
-	int rv;
-	int bar_num = xcdev->bar;
-
-	// rv = xcdev_check(__func__, xcdev, 0);
-	// if (rv < 0)
-	// 	return rv;
-	// xdev = xcdev->xdev;
-
-	off = vma->vm_pgoff << PAGE_SHIFT;
-	/* BAR physical address */
-	phys = pci_resource_start(dw->pdev, bar_num) + off;
-	vsize = vma->vm_end - vma->vm_start;
-	/* complete resource */
-	psize = pci_resource_end(dw->pdev, bar_num) -
-		pci_resource_start(dw->pdev, bar_num) + 1 - off;
-
-	dbg_sg("mmap(): xcdev = 0x%p\n", xcdev);
-	dbg_sg("mmap(): cdev->bar = %d\n", bar_num);
-	dbg_sg("mmap(): dw = 0x%p\n", dw);
-	dbg_sg("mmap(): pci_dev = 0x%p\n", dw->pdev);
-
-	dbg_sg("off = 0x%lx\n", off);
-	dbg_sg("start = 0x%llx\n",
-		(unsigned long long)pci_resource_start(dw->pdev,
-		bar_num));
-	dbg_sg("phys = 0x%lx\n", phys);
-
-	if (vsize > psize) {
-		pr_err("size overflow(%ld/%ld)\n", vsize, psize);
-		return -EINVAL;
-	}
-	/*
-	 * pages must not be cached as this would result in cache line sized
-	 * accesses to the end point
-	 */
-	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
-	/*
-	 * prevent touching the pages (byte access) for swap-in,
-	 * and prevent the pages from being swapped out
-	 */
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(6, 3, 0))
-	vma->vm_flags |= VMEM_FLAGS;
-#endif
-	/* make MMIO accessible to user space */
-	rv = io_remap_pfn_range(vma, vma->vm_start, phys >> PAGE_SHIFT,
-			vsize, vma->vm_page_prot);
-	dbg_sg("vma=0x%p, vma->vm_start=0x%lx, phys=0x%lx, size=%lu = %d\n",
-		vma, vma->vm_start, phys >> PAGE_SHIFT, vsize, rv);
-
-	if (rv) {
-		pr_err("remap fail(%d)\n", rv);
-		return -EAGAIN;
-	}
-	return 0;
-}
-
-/*
- * character device file operations for control bus (through control bridge)
- */
+/* A raw PFN mapping could outlive the tunnel and access a reused BAR. */
 static const struct file_operations ctrl_fops = {
 	.owner = THIS_MODULE,
-	.open = char_ctrl_open,
-	.release = char_ctrl_close,
+	.open = char_open,
+	.release = char_close,
 	.read = char_ctrl_read,
 	.write = char_ctrl_write,
-	.mmap = bridge_mmap,
 	.unlocked_ioctl = char_ctrl_ioctl,
 };
 

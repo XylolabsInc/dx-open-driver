@@ -61,6 +61,12 @@ static int dxrt_dev_open(struct inode *i, struct file *f)
     ctx->owner_tgid = current->tgid;
 
     if (dx->type == DX_ACC) {
+        struct dw_edma *dw __free(dx_pcie_io) = dx_pcie_io_begin(num, NULL);
+
+        if (!dw) {
+            kfree(ctx);
+            return -ENODEV;
+        }
         ret = dx_sgdma_init(num);
         if (ret) {
             pr_warn_ratelimited(MODULE_NAME "%d: %s: SGDMA init failed (%d)\n",
@@ -68,6 +74,10 @@ static int dxrt_dev_open(struct inode *i, struct file *f)
             kfree(ctx);
             return ret;
         }
+        /* Refresh cached BAR pointers before any ioctl on a reused minor. */
+        dxrt_bind_pcie_resources(dx, false);
+        dx_pcie_get(dw);
+        ctx->binding = dw;
     } else {
         dx->npu->irq_event = 0; /* irq init */
     }
@@ -136,11 +146,15 @@ static int dxrt_dev_release(struct inode *i, struct file *f)
      */
 
     if (dx->type == DX_ACC) {
-        /* Reclaim any buffers still registered on this fd, including after an
-         * abnormal exit, so pinned pages are never leaked. Must run before
-         * ctx is freed since ctx is the registration owner token. */
-        dx_sgdma_unregister_owner(ctx);
-        dx_sgdma_deinit(num);
+        struct dw_edma *dw __free(dx_pcie_io) =
+            dx_pcie_io_begin(num, ctx->binding);
+
+        /* Once detached, remove owns the remaining mappings and channels. */
+        if (dw) {
+            dx_sgdma_unregister_owner(ctx);
+            dx_sgdma_deinit(num);
+        }
+        dx_pcie_put(ctx->binding);
     }
 
     kfree(ctx);
@@ -172,8 +186,16 @@ static int dxrt_dev_flush(struct file *f, fl_owner_t id)
     if (current->tgid != ctx->owner_tgid)
         return 0;
 
-    /* Wake up all waiting threads */
-    dxrt_wakeup_waiters(dx, ctx);
+    if (ctx->binding) {
+        struct dw_edma *dw __free(dx_pcie_io) =
+            dx_pcie_io_begin(dx->id, ctx->binding);
+
+        if (!dw)
+            return 0;
+        dxrt_wakeup_waiters(dx, ctx);
+    } else {
+        dxrt_wakeup_waiters(dx, ctx);
+    }
 
     return 0;
 }
@@ -183,7 +205,7 @@ static ssize_t dxrt_dev_read(struct file *f, char __user *buf, size_t len, loff_
     struct dxrt_file_ctx *ctx = f->private_data;
     struct dxdev *dx = ctx ? ctx->dx : NULL;
 
-    if (!dx)
+    if (!dx || (ctx->binding && dx_pcie_detached(ctx->binding)))
         return -ENODEV;
     pr_debug( "%s: %s\n", f->f_path.dentry->d_iname, __func__);
 
@@ -199,7 +221,7 @@ static ssize_t dxrt_dev_write(struct file *f, const char __user *buf, size_t len
     struct dxrt_file_ctx *ctx = f->private_data;
     struct dxdev *dx = ctx ? ctx->dx : NULL;
     pr_debug( "%s: %s\n", f->f_path.dentry->d_iname, __func__);
-    if (!dx)
+    if (!dx || (ctx->binding && dx_pcie_detached(ctx->binding)))
         return -ENODEV;
     if(dx->request_handler)
     {
@@ -241,7 +263,7 @@ static int dxrt_dev_mmap(struct file *f, struct vm_area_struct *vma)
     struct dxrt_file_ctx *ctx = f->private_data;
     struct dxdev *dx = ctx ? ctx->dx : NULL;
 
-    if (!dx)
+    if (!dx || (ctx->binding && dx_pcie_detached(ctx->binding)))
         return -ENODEV;
     pr_debug( "%s: %s\n", f->f_path.dentry->d_iname, __func__);
     if(dx->type==DX_STD)
@@ -261,8 +283,8 @@ static __poll_t dxrt_dev_poll(struct file *f, poll_table *wait)
     __poll_t mask = 0;
     unsigned long flags;
 
-    if (!dx)
-        return EPOLLERR;
+    if (!dx || (ctx->binding && dx_pcie_detached(ctx->binding)))
+        return EPOLLERR | EPOLLHUP;
 
     pr_debug( "%s: %s\n", f->f_path.dentry->d_iname, __func__);
     if(dx->type==DX_STD)
@@ -307,7 +329,7 @@ static long dxrt_dev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
     struct dxdev *dx = ctx ? ctx->dx : NULL;
     dxrt_message_t msg;
 
-    if (!dx)
+    if (!dx || (ctx->binding && dx_pcie_detached(ctx->binding)))
         return -ENODEV;
     pr_debug( "%s: ioctl() cmd %d\n", f->f_path.dentry->d_iname, cmd);    
     if (_IOC_TYPE(cmd) != DXRT_IOCTL_MAGIC || \
@@ -326,35 +348,16 @@ static long dxrt_dev_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
             if(msg.cmd >=0 && msg.cmd < DXRT_CMD_MAX)
             {
                 pr_debug( MODULE_NAME "%d: message %d\n", num, msg.cmd);
-                /*
-                 * Stale-MMIO guard + lazy (re-)init are merged here so the
-                 * hot path (inference RUN_REQ / RUN_RESP_V2) does NOT pay
-                 * for dx_pcie_get_message_area() on every ioctl.  That
-                 * helper takes a spin_lock_irqsave + linked-list walk
-                 * (shared with the PCIe ISR), which adds ~1-2us per frame
-                 * at 18k+ FPS — a measurable regression.
-                 *
-                 * Safety: every path that can invalidate dx->msg etc.
-                 * (SBR / hot-unplug / AER full_reinit / link-up after
-                 * silent link-down) goes through dx_pcie_set_init_completed()
-                 * before any new ioctl can arrive.  So gating the guard
-                 * behind init_completed catches every real recovery
-                 * boundary while staying off the steady-state fast path.
-                 */
-                if (dx_pcie_test_and_clear_init_completed(dx->id)) {
-                    if (dx->type != DX_STD && dx->msg &&
-                        !dx_pcie_get_message_area(dx->id)) {
-                        pr_err(MODULE_NAME "%d: PCI device gone — clearing stale MMIO pointers\n", num);
-                        dx->msg = NULL;
-                        dx->log = NULL;
-                        dx->dl = NULL;
-                        dx->request_queue = NULL;
-                        dx->request_queue1 = NULL;
-                        dx->request_queue2 = NULL;
-                        dx->request_high_queue = NULL;
+                struct dw_edma *dw __free(dx_pcie_io) =
+                    ctx->binding ? dx_pcie_io_begin(dx->id, ctx->binding) : NULL;
+
+                if (ctx->binding) {
+                    if (!dw)
                         return -ENODEV;
-                    }
-                    dxrt_device_init(dx);
+                    if (!dx_pcie_ready(dw))
+                        return -EAGAIN;
+                    if (dx_pcie_test_and_clear_init_completed(dx->id))
+                        dxrt_device_init(dx);
                 }
                 return message_handler_general(dx, &msg, ctx);
                 // return message_handler[msg.cmd](dx, msg.data);
@@ -494,7 +497,6 @@ static int dxrt_dev_get_device_id(struct dxrt_driver *drv)
 }
 #endif
 
-/* Set device node permission to 0666 so it is accessible without udev */
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0))
 static char *dxrt_devnode(const struct device *dev, umode_t *mode)
 #else
@@ -502,7 +504,7 @@ static char *dxrt_devnode(struct device *dev, umode_t *mode)
 #endif
 {
     if (mode)
-        *mode = 0666;
+        *mode = 0660;
     return NULL;
 }
 
@@ -537,7 +539,6 @@ int dxrt_driver_cdev_init(struct dxrt_driver *drv)
                 unregister_chrdev_region(drv->dev_num, drv->num_devices);
                 return PTR_ERR(drv->dev_class);
             }
-            /* Set default permission 0666 so device is accessible without udev */
             drv->dev_class->devnode = dxrt_devnode;
         }
     }

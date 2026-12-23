@@ -15,15 +15,13 @@
 #include "dx_sgdma_cdev.h"
 #include "dx_cdev_ctrl.h"
 #include "dx_lib.h"
+#include "dx_pcie_api.h"
 
 static struct class *g_edma_class;
 
 static struct kmem_cache *cdev_cache;
 
 static atomic_t xpdev_cnt = ATOMIC_INIT(0);
-#ifdef DX_DEBUG_FS
-static int user_cnt = 0;
-#endif
 
 enum cdev_type {
 	CHAR_USER,
@@ -85,164 +83,60 @@ int dx_cdev_check(const char *fname, struct dx_dma_cdev *xcdev, bool check_engin
 	return 0;
 }
 
-#ifdef DX_DEBUG_FS
-static int config_kobject(struct dw_edma *dw, struct dx_dma_cdev *xcdev, enum cdev_type type, u16 cnt)
+static void xpdev_release(struct kref *ref)
 {
-	int rv = -EINVAL;
+	struct dx_dma_pci_dev *xpdev = container_of(ref, struct dx_dma_pci_dev, lifetime);
 
-	switch (type) {
-	case CHAR_DMA_H2C:
-	case CHAR_DMA_C2H:
-		rv = kobject_set_name(&xcdev->cdev.kobj, devnode_names[type],
-			dw->idx, cnt);
-		break;
-	case CHAR_USER:
-		rv = kobject_set_name(&xcdev->cdev.kobj, devnode_names[type],
-			dw->idx, cnt);
-		break;
-	case CHAR_EVENTS:
-		rv = kobject_set_name(&xcdev->cdev.kobj, devnode_names[type],
-			dw->idx, cnt);
-		break;
-	default:
-		pr_warn("%s: UNKNOWN type 0x%x.\n", __func__, type);
-		break;
-	}
-
-	if (rv)
-		pr_err("%s: type 0x%x, failed %d.\n", __func__, type, rv);
-	return rv;
+	dx_pcie_put(xpdev->dw);
+	kfree(xpdev);
 }
-#endif
+
+struct dw_edma *dx_cdev_begin(struct dx_dma_cdev *xcdev)
+{
+	struct dw_edma *dw = xcdev->xpdev->dw;
+
+	return dx_pcie_io_begin(dw->idx, dw);
+}
 
 int char_open(struct inode *inode, struct file *file)
 {
-	struct dx_dma_cdev *xcdev;
-	xcdev = container_of(inode->i_cdev, struct dx_dma_cdev, cdev);
-	if (!xcdev) {
-		pr_err("char device with inode 0x%lx xcdev NULL\n",
-			inode->i_ino);
-		return -EINVAL;
-	}
+	struct dx_dma_cdev *xcdev = container_of(inode->i_cdev, struct dx_dma_cdev, cdev);
+	struct dw_edma *dw __free(dx_pcie_io) = dx_cdev_begin(xcdev);
 
-	/* pointer to containing structure of the character device inode */
-	dbg_sg("[%s] - %s\n", __func__, xcdev->sys_device->kobj.name);
-	if (xcdev->magic != MAGIC_CHAR) {
-		pr_err("xcdev 0x%p inode 0x%lx magic mismatch 0x%lx\n",
-			xcdev, inode->i_ino, xcdev->magic);
-		return -EINVAL;
-	}
-	/* create a reference to our char device in the opened file */
+	if (!dw || !dx_pcie_ready(dw))
+		return -ENODEV;
+	get_device(&xcdev->node);
 	file->private_data = xcdev;
-
 	return 0;
 }
 
-/*
- * Called when the device goes from used to unused.
- */
 int char_close(struct inode *inode, struct file *file)
 {
-	struct dx_dma_cdev *xcdev = (struct dx_dma_cdev *)file->private_data;
+	struct dx_dma_cdev *xcdev = file->private_data;
 
-	if (!xcdev) {
-		pr_err("char device with inode 0x%lx xcdev NULL\n",
-			inode->i_ino);
-		return -EINVAL;
-	}
-	dbg_sg("[%s] - %s\n", __func__, xcdev->sys_device->kobj.name);
-
-	if (xcdev->magic != MAGIC_CHAR) {
-		pr_err("xcdev 0x%p magic mismatch 0x%lx\n",
-				xcdev, xcdev->magic);
-		return -EINVAL;
-	}
-
-	// /* fetch device specific data stored earlier during open */
-	// xdev = xcdev->xdev;
-	// if (!xdev) {
-	// 	pr_err("char device with inode 0x%lx xdev NULL\n",
-	// 		inode->i_ino);
-	// 	return -EINVAL;
-	// }
-
-	// if (xdev->magic != MAGIC_DEVICE) {
-	// 	pr_err("xdev 0x%p magic mismatch 0x%lx\n", xdev, xdev->magic);
-	// 	return -EINVAL;
-	// }
-
+	file->private_data = NULL;
+	put_device(&xcdev->node);
 	return 0;
 }
 
-/* create_xcdev() -- create a character device interface to data or control bus
- *
- * If at least one SG DMA engine is specified, the character device interface
- * is coupled to the SG DMA file operations which operate on the data bus. If
- * no engines are specified, the interface is coupled with the control bus.
- */
-#ifdef DX_DEBUG_FS
-static int create_sys_device(struct dx_dma_cdev *xcdev, enum cdev_type type, int idx)
+static int destroy_xcdev(struct dx_dma_cdev *xcdev)
 {
-	int last_param = 0;
-
-	if (type == CHAR_USER) {
-		last_param = user_cnt++;
-	} else {
-		last_param = idx;
+	if (xcdev->cdev_added) {
+		cdev_device_del(&xcdev->cdev, &xcdev->node);
+		xcdev->cdev_added = false;
+		put_device(&xcdev->node);
 	}
-	dbg_sg("Create device : %s.%d.%d\n", devnode_names[type], xcdev->xpdev->dw->idx, last_param);
-
-	xcdev->sys_device = device_create(g_edma_class, &xcdev->xpdev->pdev->dev,
-		xcdev->cdevno, NULL, devnode_names[type], xcdev->xpdev->dw->idx,
-		last_param);
-
-	if (IS_ERR_OR_NULL(xcdev->sys_device)) {
-		int rv = xcdev->sys_device ? PTR_ERR(xcdev->sys_device) : -ENOMEM;
-
-		xcdev->sys_device = NULL;
-		pr_err("device_create(%s) failed: %d\n", devnode_names[type], rv);
-		return rv;
-	}
-
-	return 0;
-}
-#endif
-
-static int destroy_xcdev(struct dx_dma_cdev *cdev)
-{
-	if (!cdev) {
-		pr_warn("cdev NULL.\n");
-		return -EINVAL;
-	}
-	if (cdev->magic != MAGIC_CHAR) {
-		return 0;
-	}
-
-	if (!cdev->xpdev) {
-		pr_err("xpdev NULL\n");
-		return -EINVAL;
-	}
-
-	if (cdev->sys_device) {
-		if (g_edma_class)
-			device_destroy(g_edma_class, cdev->cdevno);
-		else
-			pr_err("g_edma_class NULL\n");
-		cdev->sys_device = NULL;
-	}
-
-	if (cdev->cdev_added) {
-		cdev_del(&cdev->cdev);
-		cdev->cdev_added = false;
-	}
-	cdev->magic = 0;
-	cdev->xpdev = NULL;
-	cdev->cdevno = 0;
-
 	return 0;
 }
 
 #ifdef DX_DEBUG_FS
+static void dx_node_release(struct device *dev)
+{
+	struct dx_dma_cdev *xcdev = container_of(dev, struct dx_dma_cdev, node);
+
+	kref_put(&xcdev->xpdev->lifetime, xpdev_release);
+}
+
 static int create_xcdev(struct dx_dma_pci_dev *xpdev, struct dx_dma_cdev *xcdev,
 			int bar, enum cdev_type type, u16 cnt)
 {
@@ -268,16 +162,10 @@ static int create_xcdev(struct dx_dma_pci_dev *xpdev, struct dx_dma_cdev *xcdev,
 	 * do not register yet, create kobjects and name them,
 	 */
 	xcdev->magic = MAGIC_CHAR;
-	xcdev->cdev.owner = THIS_MODULE;
 	xcdev->xpdev = xpdev;
-	xcdev->sys_device = NULL;
 	xcdev->cdev_added = false;
 	xcdev->bar = bar;
 	xcdev->npu_id = cnt;
-
-	rv = config_kobject(xpdev->dw, xcdev, type, cnt);
-	if (rv < 0)
-		goto clear_xcdev;
 
 	switch (type) {
 	case CHAR_USER:
@@ -300,43 +188,29 @@ static int create_xcdev(struct dx_dma_pci_dev *xpdev, struct dx_dma_cdev *xcdev,
 		dx_cdev_event_init(xcdev, cnt);
 		break;
 	default:
-		pr_info("type 0x%x NOT supported.\n", type);
-		rv = -EINVAL;
-		goto clear_xcdev;
+		return -EINVAL;
 	}
 	xcdev->cdevno = MKDEV(xpdev->major, minor);
+	xcdev->cdev.owner = THIS_MODULE;
 
-	/* bring character device live */
-	rv = cdev_add(&xcdev->cdev, xcdev->cdevno, 1);
-	if (rv < 0) {
-		pr_err("cdev_add failed %d, type 0x%x.\n", rv, type);
-		goto clear_xcdev;
+	/* Each embedded device pins xpdev through the final cdev reference,
+	 * including opens racing device_add failure or device_del.
+	 */
+	kref_get(&xpdev->lifetime);
+	device_initialize(&xcdev->node);
+	xcdev->node.release = dx_node_release;
+	xcdev->node.class = g_edma_class;
+	xcdev->node.parent = &xpdev->pdev->dev;
+	xcdev->node.devt = xcdev->cdevno;
+	rv = dev_set_name(&xcdev->node, devnode_names[type], xpdev->dw->idx, cnt);
+	if (!rv)
+		rv = cdev_device_add(&xcdev->cdev, &xcdev->node);
+	if (rv) {
+		put_device(&xcdev->node);
+		return rv;
 	}
 	xcdev->cdev_added = true;
-
-	dbg_sg("xcdev 0x%p, %u:%u, %s, type 0x%x.\n",
-		xcdev, xpdev->major, minor, xcdev->cdev.kobj.name, type);
-
-	/* create device on our class */
-	if (g_edma_class) {
-		rv = create_sys_device(xcdev, type, cnt);
-		if (rv < 0)
-			goto del_cdev;
-	}
-
 	return 0;
-
-del_cdev:
-	if (xcdev->cdev_added) {
-		cdev_del(&xcdev->cdev);
-		xcdev->cdev_added = false;
-	}
-clear_xcdev:
-	xcdev->magic = 0;
-	xcdev->xpdev = NULL;
-	xcdev->sys_device = NULL;
-	xcdev->cdevno = 0;
-	return rv;
 }
 #endif
 
@@ -397,7 +271,7 @@ static void xpdev_free(struct dx_dma_pci_dev *xpdev)
 		dw->xpdev = NULL;
 	atomic_dec(&xpdev_cnt);
 	pr_info("xpdev 0x%p, cnt:%d dx_dma_device_close.\n", xpdev, atomic_read(&xpdev_cnt));
-	kfree(xpdev);
+	kref_put(&xpdev->lifetime, xpdev_release);
 }
 
 static struct dx_dma_pci_dev *xpdev_alloc(struct pci_dev *pdev, struct dw_edma *dw)
@@ -408,6 +282,8 @@ static struct dx_dma_pci_dev *xpdev_alloc(struct pci_dev *pdev, struct dw_edma *
 		return NULL;
 	memset(xpdev, 0, sizeof(*xpdev));
 
+	kref_init(&xpdev->lifetime);
+	dx_pcie_get(dw);
 	xpdev->magic = MAGIC_DEVICE;
 	xpdev->pdev = pdev;
 	xpdev->user_max = 16;
@@ -466,7 +342,6 @@ int xpdev_create_interfaces(struct dw_edma_chip *chip)
 	xpdev_flag_set(xpdev, XDF_CDEV_SG);
 
 	/* initialize user character device */
-	user_cnt = 0;
 	for (i = 0; i < chip->dw->user_bar_cnt; i++)	{
 		rv = create_xcdev(xpdev, &xpdev->user_cdev[i], chip->dw->npu_region[i].bar_num, CHAR_USER, i);
 		if (rv < 0) {
@@ -501,7 +376,6 @@ void xpdev_release_interfaces(struct dx_dma_pci_dev *xpdev)
 }
 EXPORT_SYMBOL_GPL(xpdev_release_interfaces);
 
-/* Set device node permission to 0666 so it is accessible without udev */
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0))
 static char *dx_dma_devnode(const struct device *dev, umode_t *mode)
 #else
@@ -509,7 +383,7 @@ static char *dx_dma_devnode(struct device *dev, umode_t *mode)
 #endif
 {
 	if (mode)
-		*mode = 0666;
+		*mode = 0660;
 	return NULL;
 }
 
@@ -524,7 +398,6 @@ int dx_cdev_init(void)
 		pr_err(DX_DMA_NODE_NAME ": failed to create class");
 		return -EINVAL;
 	}
-	/* Set default permission 0666 so device is accessible without udev */
 	g_edma_class->devnode = dx_dma_devnode;
 
 	/* using kmem_cache_create to enable sequential cleanup */

@@ -11,6 +11,7 @@
 /* --- Link health detection --- */
 
 enum dx_link_state dx_pcie_check_link_health(struct dw_edma *dw);
+bool dx_pcie_mmio_safe(struct dw_edma *dw);
 int dx_pcie_validate_link(struct dw_edma *dw);
 
 /* --- Quiesce / Recovery --- */

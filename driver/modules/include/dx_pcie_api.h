@@ -9,6 +9,7 @@
 #ifndef _DX_PCIE_API_H
 #define _DX_PCIE_API_H
 
+#include <linux/cleanup.h>
 #include <linux/poll.h>
 #include <dx_message.h>
 
@@ -41,6 +42,20 @@ struct deepx_pcie_info {
     int             speed; /* GEN1, GEN2...*/
     int             width; /* 1, 2, 4 */
 };
+
+/*
+ * A file reference pins only the device identity. Each operation also
+ * needs a live binding, held until the last use of any BAR or DMA object.
+ * Pass NULL for expected only when discovering the current binding.
+ */
+struct dw_edma;
+struct dw_edma *dx_pcie_io_begin(int id, struct dw_edma *expected);
+void dx_pcie_io_end(struct dw_edma *dw);
+DEFINE_FREE(dx_pcie_io, struct dw_edma *, if (_T) dx_pcie_io_end(_T))
+void dx_pcie_get(struct dw_edma *dw);
+void dx_pcie_put(struct dw_edma *dw);
+bool dx_pcie_detached(struct dw_edma *dw);
+bool dx_pcie_ready(struct dw_edma *dw);
 
 /* PCIe EXternal API */
 int dx_sgdma_init(int dev_id);

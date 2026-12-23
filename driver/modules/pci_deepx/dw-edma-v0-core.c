@@ -38,6 +38,7 @@ static inline bool dx_pcie_has_flr(struct pci_dev *dev)
 
 #include "dx_lib.h"
 #include "dx_util.h"
+#include "dx_link_health.h"
 
 enum dw_edma_control {
 	DW_EDMA_V0_CB					= BIT(0),
@@ -766,6 +767,26 @@ static void edma_reprogram_hw(struct dw_edma *dw)
 	SET_BOTH_32(dw, int_mask, 0);
 }
 
+/* pci_restore_state consumes the snapshot. Renew it before fallible
+ * MSI or eDMA setup, so a failed attempt can still be retried.
+ */
+static int dx_restore_pci_state(struct dw_edma *dw)
+{
+	struct pci_dev *pdev = dw->pdev;
+
+	if (dx_pcie_check_link_health(dw) != DX_LINK_UP)
+		return -ENODEV;
+	/* System resume may have consumed the PCI core's copy already. */
+	if (!pdev->state_saved && !dx_pcie_mmio_safe(dw) &&
+	    pci_load_saved_state(pdev, dw->probe_state))
+		return -EIO;
+	pci_restore_state(pdev);
+	if (!dx_pcie_mmio_safe(dw))
+		return -EIO;
+	pci_set_master(pdev);
+	return pci_save_state(pdev);
+}
+
 /*
  * dw_edma_v0_core_edma_restore - Restore eDMA after link recovery (no SBR)
  *
@@ -785,7 +806,7 @@ int dw_edma_v0_core_edma_restore(struct dw_edma *dw)
 	struct msi_msg cached_msi = {0};
 	unsigned long timeout;
 	u32 test_val;
-	int i;
+	int i, ret;
 
 	if (!pdev)
 		return -EIO;
@@ -793,8 +814,9 @@ int dw_edma_v0_core_edma_restore(struct dw_edma *dw)
 	pr_info("[edma_restore] restoring PCI config + eDMA (no SBR)\n");
 
 	/* Restore PCI config space (BARs, command, MSI cap) from saved state */
-	pci_restore_state(pdev);
-	pci_set_master(pdev);
+	ret = dx_restore_pci_state(dw);
+	if (ret)
+		return ret;
 
 	/*
 	 * Wait for BAR MMIO to become accessible.
@@ -805,6 +827,8 @@ int dw_edma_v0_core_edma_restore(struct dw_edma *dw)
 	 */
 	timeout = jiffies + msecs_to_jiffies(2000);
 	do {
+		if (pci_channel_offline(pdev))
+			return -ENODEV;
 		test_val = GET_32(dw, wr_engine_en);
 		if (test_val != (u32)~0u)
 			break;
@@ -904,15 +928,6 @@ int dw_edma_v0_core_edma_restore(struct dw_edma *dw)
 			GET_RW_32(dw, EDMA_DIR_WRITE, int_mask),
 			GET_RW_32(dw, EDMA_DIR_READ, int_mask));
 	}
-
-	/*
-	 * Re-save PCI state for the NEXT recovery.
-	 * pci_restore_state() above consumed the saved state (the kernel
-	 * sets dev->state_saved = false after restore).  Without this
-	 * re-save, a subsequent pci_restore_state() is a no-op and the
-	 * next link-flap recovery will see 0xFFFFFFFF on MMIO.
-	 */
-	pci_save_state(pdev);
 
 	return 0;
 }
@@ -1185,8 +1200,8 @@ int dw_edma_v0_core_pcie_reset(struct dw_edma *dw)
 	int ret;
 
 	pdev = dw->pdev;
-	if (!pdev) {
-		pr_err("[pcie_reset] no pci_dev\n");
+	if (!pdev || READ_ONCE(dw->shutting_down) || !dx_pcie_mmio_safe(dw)) {
+		pr_err("[pcie_reset] device unavailable\n");
 		return -EIO;
 	}
 
@@ -1202,7 +1217,9 @@ int dw_edma_v0_core_pcie_reset(struct dw_edma *dw)
 
 	/* Snapshot MSI + PCI config before the reset clears them. */
 	dx_edma_save_msi_before_reset(dw, &saved_msi);
-	pci_save_state(pdev);
+	ret = pci_save_state(pdev);
+	if (ret)
+		return ret;
 
 reset_again:
 	if (use_sbr) {
@@ -1229,14 +1246,15 @@ reset_again:
 				goto reset_again;
 			}
 			pr_err("[pcie_reset] FLR failed and no safe SBR available; cannot reset endpoint\n");
-			pci_restore_state(pdev);
+			dx_restore_pci_state(dw);
 			return flr_ret;
 		}
 	}
 
 	/* Restore PCI state + re-enable bus mastering. */
-	pci_restore_state(pdev);
-	pci_set_master(pdev);
+	ret = dx_restore_pci_state(dw);
+	if (ret)
+		return ret;
 
 	/* Reprogram a validated MSI message (SBR zeroed all eDMA registers). */
 	ret = dx_edma_restore_msi_after_reset(dw, &saved_msi);
@@ -1247,13 +1265,6 @@ reset_again:
 	edma_reprogram_hw(dw);
 
 	dx_edma_pcie_reset_diag(dw, pdev);
-
-	/*
-	 * Re-save PCI state for the NEXT recovery.  pci_restore_state() above
-	 * consumed the saved state — without this re-save, the next SBR or
-	 * link-flap recovery finds no saved state and leaves BARs unprogrammed.
-	 */
-	pci_save_state(pdev);
 
 	/*
 	 * FLR keeps the EP firmware alive and may not clear a latched channel
@@ -1598,7 +1609,8 @@ static void dx_dma_release_helper_channel(struct dma_chan_lock *target_lock,
 
 static bool dx_dma_mmio_poll_allowed(struct dw_edma *dw)
 {
-	return atomic_read(&dw->dev_state) == DX_DEV_LIVE &&
+	return !READ_ONCE(dw->shutting_down) && !pci_channel_offline(dw->pdev) &&
+		atomic_read(&dw->dev_state) == DX_DEV_LIVE &&
 		atomic_read(&dw->link_state) == DX_LINK_UP &&
 		!atomic_read(&dw->background_recovery_paused);
 }
@@ -1859,7 +1871,7 @@ void dw_edma_v0_core_cancel_prepared(struct dw_edma_chunk *chunk, bool is_llm)
 {
 	struct dw_edma_chan *chan = chunk->chan;
 
-	if (!is_llm)
+	if (!is_llm || !dx_dma_mmio_poll_allowed(chan->chip->dw))
 		return;
 
 	/* A prepared LLM chunk masked data Done while helper-copying the LLI.
@@ -1876,6 +1888,8 @@ int dw_edma_v0_core_prepare_start(struct dw_edma_chunk *chunk, bool first,
 	struct dw_edma *dw = chan->chip->dw;
 	int ret;
 
+	if (!dx_dma_mmio_poll_allowed(dw))
+		return -ENODEV;
 	if (first && !is_llm)
 		dw_edma_v0_core_unmask_done_abort_int(chan);
 

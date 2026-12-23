@@ -13,6 +13,8 @@
 #ifndef _DW_EDMA_CORE_H
 #define _DW_EDMA_CORE_H
 
+#include <linux/completion.h>
+#include <linux/kref.h>
 #include <linux/msi.h>
 #include <linux/pci.h>
 #include <linux/interrupt.h>
@@ -447,7 +449,14 @@ struct dw_edma {
 	struct work_struct		cleanup_work;
 
 	struct workqueue_struct		*shadow_wq; /* Dedicated WQ for parallel shadow builds */
-	bool						shutting_down;
+	struct kref lifetime;
+	refcount_t io_users;
+	struct completion io_drained;
+	bool published;
+	bool shutting_down;
+	bool resume_handshake;
+	bool restore_d3cold;
+	struct pci_saved_state *probe_state;
 
 	u16							dx_ver;			/* DXNN Version */
 	u16							user_bar_cnt;
@@ -577,7 +586,7 @@ void dw_edma_free_single_burst(struct dw_edma_chan *chan, struct dw_edma_burst *
 int dw_edma_process_done_if_stopped(struct dw_edma_chan *chan);
 bool dw_edma_shadow_transfer_active(struct dw_edma_chan *chan);
 int dx_dma_probe(struct dw_edma_chip *chip);
-int dx_dma_remove(struct dw_edma_chip *chip);
+int dx_dma_remove(struct dw_edma_chip *chip, bool mmio_safe);
 
 void set_user_irq_vec_table(struct dw_edma *dw);
 int get_nr_user_irqs(struct dw_edma *dw);

@@ -13,6 +13,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
 #include <linux/device.h>
 #include <linux/msi.h>
 #include <linux/irq.h>
@@ -31,6 +32,7 @@
 #include "dx_dma_sysfs.h"
 #include "dx_link_health.h"
 #include "dx_message.h"
+#include "dx_pcie_api.h"
 #include "dx_buf_registry.h"
 #include "version.h"
 
@@ -385,6 +387,20 @@ static void dw_edma_pcie_get_vsec_dma_data(struct pci_dev *pdev,
 	pci_dbg(pdev, "Header Type      : 0x%x\n", pdev->hdr_type);
 }
 
+/* devres invokes this on probe unwind and after remove. Open files may
+ * still hold the identity, but never the BARs or the PCI device.
+ */
+static void dx_dma_release_binding(void *data)
+{
+	struct dw_edma *dw = data;
+
+	kfree(dw->probe_state);
+	if (dw->restore_d3cold)
+		pci_d3cold_enable(dw->pdev);
+	pm_runtime_put_noidle(&dw->pdev->dev);
+	dx_pcie_put(dw);
+}
+
 static int dx_dma_pcie_probe(struct pci_dev *pdev,
 			      const struct pci_device_id *pid)
 {
@@ -394,7 +410,9 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
 	struct dw_edma_chip *chip;
 	struct dw_edma *dw;
 	int err, nr_irqs;
-	int i, mask, bar_size;
+	void __iomem *bars[PCI_STD_NUM_BARS] = {};
+	resource_size_t bar_size;
+	int i, mask;
 	int total_irqs, multi_irqs __maybe_unused;
 	u8 revision_id, prog_if;
 
@@ -415,7 +433,9 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
 	 */
 	dw_edma_pcie_get_vsec_dma_data(pdev, &vsec_data);
 	/* Mapping PCI BAR regions */
-	mask = BIT(vsec_data.rg.bar);
+	if (vsec_data.rg.bar >= PCI_STD_NUM_BARS)
+		return -EINVAL;
+	mask = BIT(vsec_data.rg.bar) | BIT(vsec_data.iatu.bar);
 	for (i = 0; i < vsec_data.user_reg_cnt; i++) {
 		mask |= BIT(vsec_data.users[i].bar);
 	}
@@ -425,10 +445,12 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
 	for (i = 0; i < vsec_data.rd_ch_cnt; i++) {
 		mask |= BIT(vsec_data.ll_rd[i].bar);
 	}
-	err = pcim_iomap_regions(pdev, mask, pci_name(pdev));
-	if (err) {
-		pci_err(pdev, "eDMA BAR I/O remapping failed\n");
-		return err;
+	for (i = 0; i < PCI_STD_NUM_BARS; i++) {
+		if (!(mask & BIT(i)))
+			continue;
+		bars[i] = pcim_iomap_region(pdev, i, pci_name(pdev));
+		if (IS_ERR(bars[i]))
+			return dev_err_probe(dev, PTR_ERR(bars[i]), "cannot map BAR%d\n", i);
 	}
 
 	pci_set_master(pdev);
@@ -468,9 +490,22 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
 	if (!chip)
 		return -ENOMEM;
 
-	dw = devm_kzalloc(dev, sizeof(*dw), GFP_KERNEL);
+	dw = kzalloc(sizeof(*dw), GFP_KERNEL);
 	if (!dw)
 		return -ENOMEM;
+
+	kref_init(&dw->lifetime);
+	dw->pdev = pdev;
+	pm_runtime_get_noresume(dev);
+	dw->restore_d3cold = !pdev->no_d3cold;
+	pci_d3cold_disable(pdev);
+	err = devm_add_action_or_reset(dev, dx_dma_release_binding, dw);
+	if (err)
+		return err;
+
+	err = pci_disable_link_state(pdev, PCIE_LINK_STATE_ALL);
+	if (err)
+		pci_warn(pdev, "cannot disable PCIe link power management (%d)\n", err);
 
 	/* Set number of IRQS */
 	dw->dx_ver = pdata->version;
@@ -541,23 +576,13 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
 	dw->event_irq_idx = get_nr_user_irqs(dw) - 1;
 	pci_dbg(pdev, "Error irq index: %d\n", dw->event_irq_idx);
 
-	/* Check BAR0 size */
-	bar_size = dx_pci_rebar_get_current_size(pdev, 0);
-	if (bar_size != -ENOTSUPP) { /* skip check logic */
-		bar_size = dx_pci_rebar_size_to_bytes(bar_size);
-		if (vsec_data.version == 2) {
-			if (bar_size !=  BAR0_MEM_SIZE) {
-				pci_err(pdev, "size of a BAR is not matched(%d)\n", bar_size);
-				err = -ENOMEM;
-				goto err_irq_vectors;
-			}
-		} else if (vsec_data.version == 3) {
-			if (bar_size !=  BAR0_MEM_SIZE_M1) {
-				pci_err(pdev, "size of a BAR is not matched(%d)\n", bar_size);
-				err = -ENOMEM;
-				goto err_irq_vectors;
-			}
-		}
+	/* The assigned resource is authoritative even without ReBAR. */
+	bar_size = pci_resource_len(pdev, vsec_data.ll_wr[0].bar);
+	if (!bar_size || (vsec_data.ll_wr[0].bar == BAR_0 &&
+	    bar_size != (vsec_data.version == 3 ? BAR0_MEM_SIZE_M1 : BAR0_MEM_SIZE))) {
+		pci_err(pdev, "invalid descriptor BAR length %pa\n", &bar_size);
+		err = -EINVAL;
+		goto err_irq_vectors;
 	}
 
 	/* Data structure initialization */
@@ -571,7 +596,7 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
 	dw->wr_ch_cnt = vsec_data.wr_ch_cnt;
 	dw->rd_ch_cnt = vsec_data.rd_ch_cnt;
 
-	dw->rg_region.vaddr = pcim_iomap_table(pdev)[vsec_data.rg.bar];
+	dw->rg_region.vaddr = bars[vsec_data.rg.bar];
 	if (!dw->rg_region.vaddr) {
 		err = -ENOMEM;
 		goto err_irq_vectors;
@@ -589,7 +614,7 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
 	dw->dma_desc_bar_num   = vsec_data.ll_wr[0].bar;
 	{
 		struct dx_edma_region *iatu = &dw->iatu_region;
-		iatu->vaddr = pcim_iomap_table(pdev)[vsec_data.iatu.bar];
+		iatu->vaddr = bars[vsec_data.iatu.bar];
 		if (!iatu->vaddr) {
 			pci_err(pdev, "iATU BAR#%d mapping fail!\n", vsec_data.iatu.bar);
 			err = -ENOMEM;
@@ -605,7 +630,7 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
 	dw->user_bar_cnt = vsec_data.user_reg_cnt;
 	for (i = 0; i < dw->user_bar_cnt; i++) {
 		struct dx_user_region *npu = &dw->npu_region[i];
-		npu->vaddr = pcim_iomap_table(pdev)[vsec_data.users[i].bar];
+		npu->vaddr = bars[vsec_data.users[i].bar];
 		if (!npu->vaddr) {
 			pci_err(pdev, "USER BAR#%d mapping Fail!\n", vsec_data.users[i].bar);
 			err = -ENOMEM;
@@ -623,7 +648,7 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
 		struct dx_edma_region *ll_region = &dw->ll_region_wr[i];
 		struct dx_edma_block *ll_block = &vsec_data.ll_wr[i];
 
-		ll_region->vaddr = pcim_iomap_table(pdev)[ll_block->bar];
+		ll_region->vaddr = bars[ll_block->bar];
 		if (!ll_region->vaddr) {
 			err = -ENOMEM;
 			goto err_irq_vectors;
@@ -640,7 +665,7 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
 		struct dx_edma_region *ll_region = &dw->ll_region_rd[i];
 		struct dx_edma_block *ll_block = &vsec_data.ll_rd[i];
 
-		ll_region->vaddr = pcim_iomap_table(pdev)[ll_block->bar];
+		ll_region->vaddr = bars[ll_block->bar];
 		if (!ll_region->vaddr) {
 			err = -ENOMEM;
 			goto err_irq_vectors;
@@ -730,10 +755,6 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
 	if (err)
 		goto err_irq_vectors;
 
-	/* Initialize per-device mutexes before any code path can contend.
-	 * dw is devm_kzalloc'd (zeroed) — without explicit mutex_init the
-	 * wait_list head is NULL, which works on the uncontended fast-path
-	 * but causes a NULL-pointer dereference on the slow-path. */
 	mutex_init(&chip->dw->wr_lock);
 	mutex_init(&chip->dw->rd_lock);
 	mutex_init(&chip->dw->outbound_mem_lock);
@@ -744,6 +765,20 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
 		pci_err(pdev, "eDMA probe failed(%d)\n", err);
 		goto err_dev_list_remove;
 	}
+
+	if (!dw->dx_msg || !dx_pcie_mmio_safe(dw)) {
+		err = -ENODEV;
+		goto err_dma_remove;
+	}
+	err = pci_save_state(pdev);
+	if (err)
+		goto err_dma_remove;
+	dw->probe_state = pci_store_saved_state(pdev);
+	if (!dw->probe_state) {
+		err = -ENOMEM;
+		goto err_dma_remove;
+	}
+	dx_link_health_init(dw);
 
 	/* Mailbox is usable here and no cdev/RT user can race us yet. */
 	dx_pcie_send_stable_check(chip->dw->idx);
@@ -762,18 +797,9 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
 	dw_edma_thread_init(chip->dw->idx);
 	chip->dw->init_completed = true;
 
-	/* Initialize link health monitoring before going LIVE */
-	dx_link_health_init(chip->dw);
-
-	atomic_set(&chip->dw->dev_state, DX_DEV_LIVE);
-
-	/* Save PCI config state for link health recovery.
-	 * pci_restore_state() in edma_restore uses this saved state
-	 * to reprogram BARs, MSI, command register after link-down. */
-	pci_save_state(pdev);
-
-	/* Start health worker after LIVE — must be last */
-	dx_link_health_start(chip->dw);
+	atomic_set(&dw->dev_state, DX_DEV_LIVE);
+	dx_dev_publish(dw);
+	dx_link_health_start(dw);
 
 	pci_err(pdev, "[%s] Probe Done!!\n", __func__);
 
@@ -782,8 +808,9 @@ static int dx_dma_pcie_probe(struct pci_dev *pdev,
 err_dma_sysfs_remove:
 	dx_dma_sysfs_device_remove(pdev);
 err_dma_remove:
-	dx_dma_remove(chip);
-	pci_clear_master(pdev);
+	dx_dma_remove(chip, dx_pcie_mmio_safe(dw));
+	if (!pci_dev_is_disconnected(pdev))
+		pci_clear_master(pdev);
 	dx_dma_sysfs_device_release(pdev);
 	pci_set_drvdata(pdev, NULL);
 
@@ -795,49 +822,56 @@ err_irq_vectors:
 	return err;
 }
 
+static void dx_dma_quiesce_channels(struct dw_edma *dw);
+
+static bool dx_dma_quiesce(struct dw_edma *dw)
+{
+	bool mmio_safe = !pci_dev_is_disconnected(dw->pdev) && dx_pcie_mmio_safe(dw);
+
+	if (mmio_safe)
+		dx_dma_quiesce_channels(dw);
+	else
+		dx_dma_quiesce_for_link_down(dw);
+	return mmio_safe;
+}
+
 static void dx_dma_pcie_remove(struct pci_dev *pdev)
 {
 	struct dw_edma_chip *chip = pci_get_drvdata(pdev);
-	int err;
+	struct dw_edma *dw = chip->dw;
+	bool mmio_safe;
+	int i;
 
-	pci_dbg(pdev, "[%s]\n", __func__);
-
-	/* Mark device as going away — callers from dxrt_driver
-	 * (dx_sgdma_deinit, dx_pcie_reset_dma_channels) check this
-	 * state before touching dw->wr_lock to avoid use-after-free. */
-	atomic_set(&chip->dw->dev_state, DX_DEV_REMOVING);
-
-	/* Stop health worker synchronously before resource teardown.
-	 * cancel_delayed_work_sync waits for in-flight worker to finish. */
-	dx_link_health_stop(chip->dw);
-
-	/* Drop registered user buffers while their DMA device is still alive. */
-	dx_buf_registry_del_device(chip->dw->idx);
-
-	/* Block new allocation/status access before tearing down its backing DMA. */
+	dx_dev_unpublish(dw);
+	dx_link_health_stop(dw);
+	xpdev_release_interfaces(dw->xpdev);
 	dx_dma_sysfs_device_remove(pdev);
 
-	/* Stopping eDMA driver */
-	err = dx_dma_remove(chip);
-	if (err)
-		pci_warn(pdev, "can't remove device properly: %d\n", err);
-	pci_clear_master(pdev);
+	/* Thread exit takes info->lock, held across the DMA completion wait.
+	 * Stop hardware and wake both DMA and RT waiters before taking it.
+	 */
+	mutex_lock(&dw->wr_lock);
+	mmio_safe = dx_dma_quiesce(dw);
+	atomic_set(&dw->dev_state, DX_DEV_REMOVING);
+	if (!mmio_safe && !pci_dev_is_disconnected(pdev))
+		pci_clear_master(pdev);
+	mutex_unlock(&dw->wr_lock);
+
+	wait_for_completion(&dw->io_drained);
+	dw_edma_thread_exit(dw->idx);
+	for (i = 0; i < dw->wr_ch_cnt; i++)
+		dw_edma_dma_deallocation(&dw->wr_dma_chan[i]);
+	for (i = 0; i < dw->rd_ch_cnt; i++)
+		dw_edma_dma_deallocation(&dw->rd_dma_chan[i]);
+
+	dx_dma_remove(chip, mmio_safe);
+	dx_buf_registry_del_device(dw->idx);
 	dx_dma_sysfs_device_release(pdev);
 	pci_set_drvdata(pdev, NULL);
-
-	/* Remove Cdev */
-	xpdev_release_interfaces(chip->dw->xpdev);
-
-	/* Remove device list */
-	dx_dev_list_remove(chip->dw);
-
-	/* Freeing IRQs */
+	dx_dev_list_remove(dw);
 	pci_free_irq_vectors(pdev);
-
-	dw_edma_thread_exit(chip->dw->idx);
 }
 
-static void dx_dma_quiesce_channels(struct dw_edma *dw);
 static int dx_dma_reinit_hw(struct pci_dev *pdev, struct dw_edma *dw);
 
 #ifdef CONFIG_PM_SLEEP
@@ -851,11 +885,9 @@ static int dx_pcie_suspend(struct device *dev)
 	if (!chip || !chip->dw)
 		return 0;
 
-	atomic_set(&chip->dw->background_recovery_paused, 1);
-	dx_dma_quiesce_channels(chip->dw);
-	cancel_delayed_work_sync(&chip->dw->health_work);
-	cancel_work_sync(&chip->dw->recovery_work);
-	pci_save_state(pdev);
+	dx_link_health_stop(chip->dw);
+	if (dx_dma_quiesce(chip->dw) && pci_save_state(pdev))
+		pci_warn(pdev, "suspend: could not save PCI state\n");
 
 	return 0;
 }
@@ -871,21 +903,14 @@ static int dx_pcie_resume(struct device *dev)
 	if (!chip || !chip->dw)
 		return 0;
 
+	/* The PCI core can restore PCI_COMMAND before this callback. Repeat
+	 * the probe handshake on resume even when Memory Space is set.
+	 * Keep it pending if the tunnel comes back asynchronously.
+	 */
+	chip->dw->resume_handshake = true;
 	ret = dx_dma_reinit_hw(pdev, chip->dw);
-	atomic_set(&chip->dw->background_recovery_paused, 0);
-	if (ret) {
-		pci_err(pdev,
-			"PM resume: reinit_hw failed (%d), health worker will retry\n",
-			ret);
-		if (atomic_read(&chip->dw->link_health_enabled))
-			schedule_delayed_work(&chip->dw->health_work, 0);
-		return ret;
-	}
-
 	dx_link_health_start(chip->dw);
-	pci_info(pdev, "PM resume: done\n");
-
-	return 0;
+	return ret;
 }
 
 static SIMPLE_DEV_PM_OPS(dx_pcie_pm_ops, dx_pcie_suspend, dx_pcie_resume);
@@ -905,19 +930,22 @@ static void dx_dma_quiesce_channels(struct dw_edma *dw)
 
 	/* Block new submissions */
 	atomic_set(&dw->dev_state, DX_DEV_AER_RESET);
-
-	/* Bump epoch so in-flight threads detect stale context */
-	atomic_inc(&dw->recovery_epoch);
-
-	/* Full barrier: epoch + dev_state visible before hw_err / wq reads */
-	smp_mb();
+	atomic_set(&dw->link_state, DX_LINK_DOWN);
 
 	/* Stop shadow prebuild work before resetting channel state. */
 	if (dw->shadow_wq)
 		flush_workqueue(dw->shadow_wq);
 
-	/* Stop eDMA engine HW */
-	dw_edma_v0_core_off(dw);
+	/* Stop DMA before publishing a new epoch: a transfer that observes
+	 * the change can immediately drop its streaming DMA mapping.
+	 */
+	if (dx_pcie_mmio_safe(dw)) {
+		dw_edma_v0_core_off(dw);
+		if (READ_ONCE(dw->shutting_down))
+			pci_clear_master(dw->pdev);
+	}
+	atomic_inc(&dw->recovery_epoch);
+	smp_mb__after_atomic();
 
 	/* Wake all sleeping transfer threads via hw_err */
 	for (i = 0; i < dw->wr_ch_cnt + dw->rd_ch_cnt; i++) {
@@ -961,17 +989,11 @@ static pci_ers_result_t dx_dma_pcie_error_detected(struct pci_dev *pdev,
 	if (!chip || !chip->dw)
 		return PCI_ERS_RESULT_DISCONNECT;
 
-	atomic_set(&chip->dw->background_recovery_paused, 1);
-	if (error == pci_channel_io_normal) {
-		dx_dma_quiesce_channels(chip->dw);
-	} else {
+	dx_link_health_stop(chip->dw);
+	if (error == pci_channel_io_normal)
+		dx_dma_quiesce(chip->dw);
+	else
 		dx_dma_quiesce_for_link_down(chip->dw);
-	}
-
-	/* Drain background recovery after AER_RESET is visible so workers
-	 * cannot re-arm themselves during reset handling. */
-	cancel_delayed_work_sync(&chip->dw->health_work);
-	cancel_work_sync(&chip->dw->recovery_work);
 
 	if (error == pci_channel_io_perm_failure)
 		return PCI_ERS_RESULT_DISCONNECT;
@@ -988,12 +1010,7 @@ static pci_ers_result_t dx_dma_pcie_error_slot_reset(struct pci_dev *pdev)
 	if (!chip || !chip->dw)
 		return PCI_ERS_RESULT_DISCONNECT;
 
-	/* Re-enable the device after slot reset */
-	if (pci_enable_device(pdev)) {
-		pci_err(pdev, "Cannot re-enable device after reset\n");
-		return PCI_ERS_RESULT_DISCONNECT;
-	}
-
+	/* pcim_enable_device owns the enable count. Reinit restores config. */
 	if (dx_dma_reinit_hw(pdev, chip->dw) < 0) {
 		pci_err(pdev, "reinit_hw failed after slot_reset\n");
 		return PCI_ERS_RESULT_DISCONNECT;
@@ -1011,15 +1028,6 @@ static void dx_dma_pcie_error_resume(struct pci_dev *pdev)
 	if (!chip || !chip->dw)
 		return;
 
-	/*
-	 * reinit_hw already set dev_state = LIVE in slot_reset.
-	 * resume is a no-op unless slot_reset was not called.
-	 */
-	if (atomic_read(&chip->dw->dev_state) != DX_DEV_LIVE)
-		atomic_set(&chip->dw->dev_state, DX_DEV_LIVE);
-	atomic_set(&chip->dw->background_recovery_paused, 0);
-
-	/* Restart health worker after AER recovery if user enabled it. */
 	dx_link_health_start(chip->dw);
 }
 
@@ -1038,11 +1046,9 @@ static void dx_dma_pcie_reset_prepare(struct pci_dev *pdev)
 	if (!chip || !chip->dw)
 		return;
 
-	atomic_set(&chip->dw->background_recovery_paused, 1);
-	dx_dma_quiesce_channels(chip->dw);
-	cancel_delayed_work_sync(&chip->dw->health_work);
-	cancel_work_sync(&chip->dw->recovery_work);
-	pci_save_state(pdev);
+	dx_link_health_stop(chip->dw);
+	if (dx_dma_quiesce(chip->dw) && pci_save_state(pdev))
+		pci_warn(pdev, "reset: could not save PCI state\n");
 }
 
 static void dx_dma_pcie_reset_done(struct pci_dev *pdev)
@@ -1056,7 +1062,6 @@ static void dx_dma_pcie_reset_done(struct pci_dev *pdev)
 
 	if (dx_dma_reinit_hw(pdev, chip->dw) < 0)
 		pci_err(pdev, "reinit_hw failed after reset_done\n");
-	atomic_set(&chip->dw->background_recovery_paused, 0);
 
 	/* Restart health worker after reset recovery if user enabled it. */
 	dx_link_health_start(chip->dw);
@@ -1135,7 +1140,7 @@ static void dx_dma_pcie_shutdown(struct pci_dev *pdev)
 	link_state = dx_pcie_check_link_health(dw);
 	ret = pci_read_config_word(pdev, PCI_COMMAND, &command);
 	mmio_safe = link_state == DX_LINK_UP &&
-		    ret == PCIBIOS_SUCCESSFUL &&
+		    ret == PCIBIOS_SUCCESSFUL && command != U16_MAX &&
 		    (command & PCI_COMMAND_MEMORY);
 	if (mmio_safe)
 		dx_dma_quiesce_channels(dw);

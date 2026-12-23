@@ -75,8 +75,88 @@ static LIST_HEAD(dx_dev_list);
 static DEFINE_SPINLOCK(dx_dev_lock);
 static DEFINE_IDA(dx_dev_ida);
 
-static LIST_HEAD(dx_dev_rcu_list);
-// static DEFINE_SPINLOCK(dx_dev_rcu_lock);
+static void dx_dev_free(struct kref *ref)
+{
+	kfree(container_of(ref, struct dw_edma, lifetime));
+}
+
+void dx_pcie_get(struct dw_edma *dw)
+{
+	kref_get(&dw->lifetime);
+}
+EXPORT_SYMBOL_GPL(dx_pcie_get);
+
+void dx_pcie_put(struct dw_edma *dw)
+{
+	kref_put(&dw->lifetime, dx_dev_free);
+}
+EXPORT_SYMBOL_GPL(dx_pcie_put);
+
+bool dx_pcie_detached(struct dw_edma *dw)
+{
+	return dw && READ_ONCE(dw->shutting_down);
+}
+EXPORT_SYMBOL_GPL(dx_pcie_detached);
+
+bool dx_pcie_ready(struct dw_edma *dw)
+{
+	return !dx_pcie_detached(dw) &&
+	       atomic_read(&dw->dev_state) == DX_DEV_LIVE &&
+	       atomic_read(&dw->link_state) == DX_LINK_UP &&
+	       !atomic_read(&dw->background_recovery_paused) &&
+	       !pci_channel_offline(dw->pdev);
+}
+EXPORT_SYMBOL_GPL(dx_pcie_ready);
+
+void dx_dev_publish(struct dw_edma *dw)
+{
+	unsigned long flags;
+
+	init_completion(&dw->io_drained);
+	refcount_set(&dw->io_users, 1);
+	spin_lock_irqsave(&dx_dev_lock, flags);
+	dw->published = true;
+	spin_unlock_irqrestore(&dx_dev_lock, flags);
+}
+
+void dx_pcie_io_end(struct dw_edma *dw)
+{
+	if (refcount_dec_and_test(&dw->io_users))
+		complete(&dw->io_drained);
+}
+EXPORT_SYMBOL_GPL(dx_pcie_io_end);
+
+void dx_dev_unpublish(struct dw_edma *dw)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&dx_dev_lock, flags);
+	dw->published = false;
+	WRITE_ONCE(dw->shutting_down, true);
+	spin_unlock_irqrestore(&dx_dev_lock, flags);
+	/* Drop the probe reference. Wake sleepers before waiting for drain. */
+	dx_pcie_io_end(dw);
+}
+
+struct dw_edma *dx_pcie_io_begin(int id, struct dw_edma *expected)
+{
+	struct dw_edma *dw, *found = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dx_dev_lock, flags);
+	list_for_each_entry(dw, &dx_dev_list, list_head) {
+		if (dw->idx != id || (expected && dw != expected))
+			continue;
+		if (dw->published && !dx_pcie_detached(dw)) {
+			refcount_inc(&dw->io_users);
+			found = dw;
+		}
+		break;
+	}
+	spin_unlock_irqrestore(&dx_dev_lock, flags);
+	return found;
+}
+EXPORT_SYMBOL_GPL(dx_pcie_io_begin);
 
 #ifndef list_last_entry
 #define list_last_entry(ptr, type, member) list_entry((ptr)->prev, type, member)

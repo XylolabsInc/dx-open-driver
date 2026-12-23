@@ -1967,7 +1967,17 @@ static int dw_edma_device_terminate_all(struct dma_chan *dchan)
 	/* Drop any chunk that was staged but not launched. */
 	chan->pending_launch_chunk = NULL;
 
-	if (!chan->configured) {
+	/* Removal and link loss already stopped the engine or made its
+	 * registers inaccessible. Drain software lists without a reset.
+	 */
+	if (READ_ONCE(chan->chip->dw->shutting_down) ||
+	    atomic_read(&chan->chip->dw->dev_state) == DX_DEV_AER_RESET ||
+	    pci_channel_offline(chan->chip->dw->pdev)) {
+		chan->request = EDMA_REQ_NONE;
+		chan->status = EDMA_ST_IDLE;
+		chan->configured = false;
+		drain_desc = true;
+	} else if (!chan->configured) {
 		/* Do nothing */
 	} else if (chan->status == EDMA_ST_PAUSE) {
 		chan->status = EDMA_ST_IDLE;
@@ -2796,6 +2806,8 @@ static irqreturn_t dw_edma_interrupt(int irq, void *data, bool write)
 #ifdef DMA_PERF_MEASURE
 	struct dw_edma_info *info;
 #endif
+	if (!dx_pcie_ready(dw))
+		return IRQ_NONE;
 	if (write) {
 		total = dw->wr_ch_cnt;
 		off = 0;
@@ -2883,6 +2895,8 @@ static irqreturn_t dw_edma_single_msi_interrupt(int irq, void *data)
     irqreturn_t ret = IRQ_NONE;
     irqreturn_t r;
 
+    if (!dx_pcie_ready(dw))
+        return IRQ_NONE;
     r = dw_edma_interrupt_write(irq, data);
     if (r == IRQ_HANDLED)
         ret = IRQ_HANDLED;
@@ -2905,6 +2919,8 @@ static irqreturn_t dw_edma_user_irq_npu(int irq, void *data)
 	struct dx_edma_irq *dw_irq = data;
 	struct dx_dma_user_irq *user_irq = &dw_irq->user_irq;
 
+	if (!dx_pcie_ready(dw_irq->dw))
+		return IRQ_NONE;
 	dbg_irq("[%d][%s] called!! data:%p, name:%s, msi:0x%x, data:0x%x\n",
 		irq, __func__, data, user_irq->name, dw_irq->msi.address_lo, dw_irq->msi.data);
 
@@ -2918,6 +2934,8 @@ static irqreturn_t dw_edma_user_events(int irq, void *data)
 	struct dx_edma_irq *dw_irq = data;
 	struct dx_dma_user_irq *user_irq = &dw_irq->user_irq;
 
+	if (!dx_pcie_ready(dw_irq->dw))
+		return IRQ_NONE;
 	dbg_irq("[%d][%s] called!! data:%p, name:%s, msi:0x%x\n",
 		irq, __func__, data, user_irq->name, dw_irq->msi.address_lo);
 
@@ -3412,7 +3430,8 @@ int dx_dma_probe(struct dw_edma_chip *chip)
 	/* Disable eDMA, only to establish the ideal initial conditions */
 	dw_edma_v0_core_off(dw);
 
-	/* Request IRQs */
+	/* request_irq can call the handler immediately. */
+	dx_user_irq_init(dw);
 	err = dw_edma_irq_request(chip, &wr_alloc, &rd_alloc);
 	if (err)
 		goto err_irq_free;
@@ -3438,8 +3457,6 @@ int dx_dma_probe(struct dw_edma_chip *chip)
 	}
 	dw_edma_v0_core_engine_enable(dw->chan);
 
-	/* Set up data user IRQ data strutures */
-	dx_user_irq_init(dw);
 
 #if IS_ENABLED(CONFIG_DX_AI_ACCEL_RT)
 	if (dx_pcie_message_init(dw->idx)) {
@@ -3487,7 +3504,7 @@ err_irq_free:
 }
 
 
-int dx_dma_remove(struct dw_edma_chip *chip)
+int dx_dma_remove(struct dw_edma_chip *chip, bool mmio_safe)
 {
 	struct dw_edma_chan *chan, *_chan;
 	struct device *dev = chip->dev;
@@ -3496,8 +3513,9 @@ int dx_dma_remove(struct dw_edma_chip *chip)
 
 	WRITE_ONCE(dw->shutting_down, true);
 
-	/* Disable eDMA */
-	dw_edma_v0_core_off(dw);
+	/* Also reached on probe unwind, before the usual remove quiesce. */
+	if (mmio_safe && dx_pcie_mmio_safe(dw))
+		dw_edma_v0_core_off(dw);
 
 	/*
 	 * Flush in-flight shadow work early so terminate_all doesn't
@@ -3586,7 +3604,8 @@ int dx_dma_remove(struct dw_edma_chip *chip)
 	/* Power management */
 	if (dw->pm_runtime_managed)
 		pm_runtime_disable(dev);
-	dw_edma_v0_core_engine_disable(dw->chan);
+	if (mmio_safe && dx_pcie_mmio_safe(dw))
+		dw_edma_v0_core_engine_disable(dw->chan);
 
 	return 0;
 }

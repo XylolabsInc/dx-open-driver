@@ -150,7 +150,12 @@ void dxrt_device_init_early(struct dxdev *dev)
 
     /* Bind mailbox/request pointers before link callbacks can schedule
      * readiness work; callbacks themselves still do not touch BAR MMIO. */
-    dxrt_bind_pcie_resources(dev, false);
+    {
+        struct dw_edma *dw __free(dx_pcie_io) = dx_pcie_io_begin(num, NULL);
+
+        if (dw)
+            dxrt_bind_pcie_resources(dev, false);
+    }
 
     /* Register ISR→RT wake-up callbacks eagerly so link/response/event
      * notifications are delivered even without an open fd. */
@@ -1193,12 +1198,15 @@ retry:
             if (atomic_read(&dev->response_pending[ch]) == 0) {
                 pr_debug(MODULE_NAME "%d: %s, ch%d: start to wait.\n", num, __func__, ch);
                 ret = wait_event_interruptible(dev->response_wq[ch],
+                    dx_pcie_detached(ctx->binding) ||
                     atomic_read(&dev->response_pending[ch]) > 0 ||
                     atomic_read(&dev->recovering) ||
                     (ctx && atomic_read(&ctx->terminating)) ||
                     dxrt_dev_state_errno(dev));
                 if (ret == -ERESTARTSYS)
                     return -ERESTARTSYS;
+                if (dx_pcie_detached(ctx->binding))
+                    return -ENODEV;
                 if (ctx && atomic_read(&ctx->terminating))
                     return -ECANCELED;
                 ret = dxrt_dev_state_errno(dev);
@@ -1274,11 +1282,14 @@ retry:
                 return ret;
 
             wait_ret = wait_event_interruptible(dev->response_wq[ch],
+                dx_pcie_detached(ctx->binding) ||
                 atomic_read(&dev->response_pending[ch]) > 0 ||
                 atomic_read(&dev->recovering) ||
                 dxrt_dev_state_errno(dev) ||
                 (ctx && atomic_read(&ctx->terminating)));
 
+            if (dx_pcie_detached(ctx->binding))
+                return -ENODEV;
             if (wait_ret == -ERESTARTSYS) {
                 pr_debug("%d: %s: interrupted by signal\n", num, __func__);
                 return -ERESTARTSYS;
@@ -1358,10 +1369,13 @@ retry_output:
             if (ret)
                 return ret;
             wait_ret = wait_event_interruptible(dev->response_wq[ch],
+                dx_pcie_detached(ctx->binding) ||
                 atomic_read(&dev->response_pending[ch]) > 0 ||
                 atomic_read(&dev->recovering) ||
                 dxrt_dev_state_errno(dev) ||
                 (ctx && atomic_read(&ctx->terminating)));
+            if (dx_pcie_detached(ctx->binding))
+                return -ENODEV;
             if (wait_ret == -ERESTARTSYS)
                 return -ERESTARTSYS;
             if (ctx && atomic_read(&ctx->terminating))
@@ -2094,12 +2108,15 @@ retry_after_recovery:
         pr_debug(MODULE_NAME "%d:%d %s: recovery in progress, waiting...\n",
             num, current->tgid, __func__);
         wait_ret = wait_event_interruptible(dev->event_wq,
+            (ctx && dx_pcie_detached(ctx->binding)) ||
             !atomic_read(&dev->recovering) ||
             (ctx && atomic_read(&ctx->terminating)));
         if (wait_ret == -ERESTARTSYS)
             return -ERESTARTSYS;
         if (ctx && atomic_read(&ctx->terminating))
             return -ECANCELED;
+        if (ctx && dx_pcie_detached(ctx->binding))
+            return -ENODEV;
         /* Recovery done — fall through to normal event wait.
          * Queues were cleared during recovery, so the wait below
          * will block until the next real event arrives. */
@@ -2112,13 +2129,16 @@ retry_after_recovery:
     /* Wait for event with termination and recovery check */
     wait_ret = wait_event_interruptible(
         dev->event_wq,
-        dx_pcie_is_event_pending(num) ||
+        (ctx && dx_pcie_detached(ctx->binding)) ||
+            dx_pcie_is_event_pending(num) ||
             atomic_read(&dev->recovering) ||
             (ctx && atomic_read(&ctx->terminating)));
     if (wait_ret == -ERESTARTSYS)
         return -ERESTARTSYS;
     if (ctx && atomic_read(&ctx->terminating))
         return -ECANCELED;
+    if (ctx && dx_pcie_detached(ctx->binding))
+        return -ENODEV;
     /* If woken by recovery starting, loop back and wait for it to finish
      * instead of returning -ECANCELED to user-space. */
     if (atomic_read(&dev->recovering))
@@ -2238,7 +2258,8 @@ static int dxrt_handle_rt_drv_info_sub(struct dxdev* dev, dxrt_message_t* msg, s
  * dxrt_wait_fw_reboot_complete - Wait for FW to complete bootloader-level reboot.
  * @dev: The deepx device on kernel
  * @msg: User-space ioctl message buffer (recovery cmd payload)
- * @ctx: File context (unused)
+ * @ctx: File context whose binding is pinned by the ioctl
+ * @epoch: Recovery epoch reserved by the caller
  *
  * Background: The DXRT_CMD_RECOVERY command triggers a full FW bootloader
  * reboot (romcode → bootloader → FreeRTOS), not just an internal soft reset.
@@ -2264,12 +2285,13 @@ static int dxrt_handle_rt_drv_info_sub(struct dxdev* dev, dxrt_message_t* msg, s
  *
  * Return: 0 on success (FW boot complete, PING ok)
  *        -ETIMEDOUT if FW does not observably ack or does not finish reboot
+ *        -EAGAIN if the binding or recovery epoch changes during the wait
  */
 #define DXRT_FW_CMD_ACK_WINDOW_MS   2000u
 
 static int dxrt_wait_fw_reboot_complete(struct dxdev *dev,
                                         dxrt_message_t *msg,
-                                        struct dxrt_file_ctx *ctx)
+                                        struct dxrt_file_ctx *ctx, int epoch)
 {
     int num = dev->id;
     unsigned long total_deadline;
@@ -2277,8 +2299,6 @@ static int dxrt_wait_fw_reboot_complete(struct dxdev *dev,
     bool saw_drop = false;
     bool ready = false;
     int ret = 0;
-
-    (void)ctx;
 
     /* Send recovery cmd as a one-shot notify (no ack wait).
      * The ack will never come because FW will restart immediately. */
@@ -2315,6 +2335,8 @@ static int dxrt_wait_fw_reboot_complete(struct dxdev *dev,
 
     /* Phase A: observe MAILBOX_READY drop (FW acknowledged & started reboot). */
     for (;;) {
+        if (!dx_pcie_ready(ctx->binding) || atomic_read(&dev->recovery_epoch) != epoch)
+            return -EAGAIN;
         if (!dx_dlmsg_mailbox_ready(dev->dl)) {
             saw_drop = true;
             break;
@@ -2339,6 +2361,8 @@ static int dxrt_wait_fw_reboot_complete(struct dxdev *dev,
 
     /* Phase B: observe MAILBOX_READY return (FW finished reboot & re-published). */
     for (;;) {
+        if (!dx_pcie_ready(ctx->binding) || atomic_read(&dev->recovery_epoch) != epoch)
+            return -EAGAIN;
         if (dx_dlmsg_mailbox_ready(dev->dl)) {
             ready = true;
             break;
@@ -2358,7 +2382,8 @@ post_wait:
         atomic_set(&dev->dev_state, DXRT_STATE_TRANSPORT_OK);
         dx_pcie_set_init_completed(num);
         cancel_delayed_work(&dev->recovery_ready_work);
-        schedule_delayed_work(&dev->recovery_ready_work, 0);
+        mod_delayed_work(system_freezable_power_efficient_wq,
+                         &dev->recovery_ready_work, 0);
 
         /* Block until recovery_ready_work completes.  recovery_ready_work owns the
          * final dev_state transition (READY / FW_HANG / PERM_FAIL) and
@@ -2433,7 +2458,7 @@ post_wait:
 static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct dxrt_file_ctx *ctx)
 {
     int ret = 0;
-    int i, num = dev->id;
+    int i, epoch, num = dev->id;
     dxrt_dev_state_t state;
     (void)ctx;
     if (dev->type == DX_STD) {
@@ -2486,7 +2511,7 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
         /* 1. Set recovering flag early — blocks new requests
          *    and enables waiter threads to detect recovery wakeup */
         atomic_set(&dev->recovering, 1);
-        atomic_inc(&dev->recovery_epoch);
+        epoch = atomic_inc_return(&dev->recovery_epoch);
 
         /* 2. Clear scheduler queue list */
         clear_queue_list(dev);
@@ -2495,6 +2520,10 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
          *    Returns: 0 = success, 1 = PCIe SBR performed (FW was reset),
          *             <0 = error */
         ret = dx_pcie_reset_dma_channels(num);
+        if (dx_pcie_detached(ctx->binding)) {
+            mutex_unlock(&dev->recovery_mutex);
+            return -ENODEV;
+        }
         if (ret < 0)
             pr_warn(MODULE_NAME "%d: %s: DMA channel reset error (%d)\n",
                 num, __func__, ret);
@@ -2576,7 +2605,12 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
 
             ret = 0;
         } else if (ret == 0) {
-            ret = dxrt_wait_fw_reboot_complete(dev, msg, ctx);
+            ret = dxrt_wait_fw_reboot_complete(dev, msg, ctx, epoch);
+            if (ret == -EAGAIN) {
+                /* A link event can already own the recovery state. */
+                mutex_unlock(&dev->recovery_mutex);
+                return ret;
+            }
         }
         /* else ret < 0: DMA reset failed, skip FW notify */
 

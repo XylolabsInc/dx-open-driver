@@ -608,6 +608,7 @@ struct dxrt_driver {
 };
 
 struct dxrt_file_ctx {
+    struct dw_edma *binding;
     struct dxdev *dx;
     atomic_t terminating;
     pid_t owner_tgid;

@@ -29,6 +29,7 @@
 #include "dw-edma-thread.h"
 #include "dw-edma-v0-core.h"
 #include "dx_util.h"
+#include "dx_pcie_api.h"
 
 #define IOCTL_PRINT 1
 
@@ -74,28 +75,14 @@ static loff_t dx_sgdma_cdev_llseek(struct file *file, loff_t off, int whence)
 
 /* when open() is called */
 int dx_sgdma_cdev_open(struct inode *inode, struct file *filp) {
-	struct dx_dma_cdev *xcdev;
-	struct dw_edma *dw;
+	struct dx_dma_cdev *xcdev = container_of(inode->i_cdev, struct dx_dma_cdev, cdev);
+	struct dw_edma *dw __free(dx_pcie_io) = dx_cdev_begin(xcdev);
 	unsigned long flags;
 	int ret;
 	u16 h2c_max;
 
-	ret = char_open(inode, filp);
-	if (ret)
-		return ret;
-	xcdev = (struct dx_dma_cdev *)filp->private_data;
-	dw = xcdev->xpdev->dw;
-	if (atomic_read(&dw->dev_state) == DX_DEV_REMOVING)
+	if (!dw || !dx_pcie_ready(dw))
 		return -ENODEV;
-	if (atomic_read(&dw->dev_state) != DX_DEV_LIVE ||
-	    atomic_read(&dw->link_state) != DX_LINK_UP ||
-	    atomic_read(&dw->background_recovery_paused)) {
-		pr_warn_ratelimited("[%s] dev %d: DMA cdev open rejected while not ready (dev_state=%d link_state=%d paused=%d)\n",
-			__func__, dw->idx, atomic_read(&dw->dev_state),
-			atomic_read(&dw->link_state),
-			atomic_read(&dw->background_recovery_paused));
-		return -EAGAIN;
-	}
 
 	spin_lock_irqsave(&xcdev->lock, flags);
 	xcdev->f_count++;
@@ -103,7 +90,7 @@ int dx_sgdma_cdev_open(struct inode *inode, struct file *filp) {
 
 	dbg_sg("[%s][%s][%s] Device_#%d NPU_#%d called!(count:%d)\n", __func__,
 		!xcdev->write ? "W" : "R",
-		xcdev->sys_device->kobj.name,
+		dev_name(&xcdev->node),
 		dw->idx, xcdev->npu_id,
 		xcdev->f_count);
 	/* TODO - Check device busy */
@@ -132,6 +119,8 @@ int dx_sgdma_cdev_open(struct inode *inode, struct file *filp) {
 	if (ret)
 		goto err_open;
 
+	get_device(&xcdev->node);
+	filp->private_data = xcdev;
 	return 0;
 
 err_open:
@@ -144,10 +133,12 @@ err_open:
 /* when last close() is called */
 int dx_sgdma_cdev_release(struct inode *inode, struct file *filp) {
 	struct dx_dma_cdev *xcdev = (struct dx_dma_cdev *)filp->private_data;
-	struct dw_edma *dw = xcdev->xpdev->dw;
+	struct dw_edma *dw __free(dx_pcie_io) = dx_cdev_begin(xcdev);
 	unsigned long flags;
 	int count;
 
+	if (!dw)
+		return char_close(inode, filp);
 	spin_lock_irqsave(&xcdev->lock, flags);
 	xcdev->f_count--;
 	count = xcdev->f_count;
@@ -155,7 +146,7 @@ int dx_sgdma_cdev_release(struct inode *inode, struct file *filp) {
 
 	dbg_sg("[%s][%s][%s] Device_#%d NPU_#%d called!(count:%d)\n", __func__,
 		!xcdev->write ? "W" : "R",
-		xcdev->sys_device->kobj.name,
+		dev_name(&xcdev->node),
 		dw->idx, xcdev->npu_id,
 		count);
 
@@ -168,7 +159,7 @@ int dx_sgdma_cdev_release(struct inode *inode, struct file *filp) {
 			dw_edma_dma_deallocation(&dw->rd_dma_chan[xcdev->npu_id]);
 	}
 
-	return 0;
+	return char_close(inode, filp);
 }
 
 long dx_sgdma_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long data) {
@@ -187,9 +178,11 @@ long dx_sgdma_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long data
 /* Copy userspace buffer to kernel buffer  */
 ssize_t dx_sgdma_cdev_write(struct file *filp, const char __user *buf, size_t count, loff_t *pos) {
 	struct dx_dma_cdev *xcdev = (struct dx_dma_cdev *)filp->private_data;
-	struct dw_edma *dw = xcdev->xpdev->dw;
-	size_t ret;
+	struct dw_edma *dw __free(dx_pcie_io) = dx_cdev_begin(xcdev);
+	ssize_t ret;
 
+	if (!dw || !dx_pcie_ready(dw))
+		return -ENODEV;
 	ret = dx_sgdma_write_user(dw, buf, (u64)*pos, count, xcdev->npu_id, false);
 
 	return ret;
@@ -198,9 +191,11 @@ ssize_t dx_sgdma_cdev_write(struct file *filp, const char __user *buf, size_t co
 /* copy kernel buffer to userspace buffer, saved by write */
 ssize_t dx_sgdma_cdev_read(struct file *filp, char __user *buf, size_t count, loff_t *pos) {
 	struct dx_dma_cdev *xcdev = (struct dx_dma_cdev *)filp->private_data;
-	struct dw_edma *dw = xcdev->xpdev->dw;
-	size_t ret;
+	struct dw_edma *dw __free(dx_pcie_io) = dx_cdev_begin(xcdev);
+	ssize_t ret;
 
+	if (!dw || !dx_pcie_ready(dw))
+		return -ENODEV;
 	ret = dx_sgdma_read_user(dw, buf, (u64)*pos, count, xcdev->npu_id);
 
 	return ret;

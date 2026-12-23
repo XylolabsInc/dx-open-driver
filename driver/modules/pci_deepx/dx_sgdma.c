@@ -607,6 +607,7 @@ int dx_pcie_reset_dma_channels(int dev_id)
 	 * calling dmaengine_terminate_all() on channels that new
 	 * post-recovery transfers may be using. */
 	atomic_inc(&dw->recovery_epoch);
+	atomic_set(&dw->link_state, DX_LINK_RECOVERING);
 	atomic_set(&dw->dev_state, DX_DEV_RECOVERING);
 
 	/*
@@ -766,7 +767,9 @@ int dx_pcie_reset_dma_channels(int dev_id)
 	}
 
 	/* Allow new DMA submissions now that recovery is complete */
-	atomic_set(&dw->dev_state, DX_DEV_LIVE);
+	if (atomic_cmpxchg(&dw->dev_state, DX_DEV_RECOVERING, DX_DEV_LIVE) ==
+	    DX_DEV_RECOVERING)
+		atomic_cmpxchg(&dw->link_state, DX_LINK_RECOVERING, DX_LINK_UP);
 	mutex_unlock(&dw->wr_lock);
 
 	pr_info("[%s] dev %d DMA channel reset %s\n",

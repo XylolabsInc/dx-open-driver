@@ -408,7 +408,8 @@ void dxrt_link_event_notify(u32 dev_id, dx_pcie_link_event_t ev, void *data)
     if (!dev || dev->type == DX_STD)
         return;
 
-    if (atomic_read(&dev->dev_state) == DXRT_STATE_PERM_FAIL) {
+    if (ev != DX_PCIE_LINK_EV_DOWN &&
+        atomic_read(&dev->dev_state) == DXRT_STATE_PERM_FAIL) {
         pr_warn_ratelimited(MODULE_NAME "%d: ignoring link event %d in PERM_FAIL\n",
             dev_id, ev);
         return;
@@ -419,7 +420,8 @@ void dxrt_link_event_notify(u32 dev_id, dx_pcie_link_event_t ev, void *data)
         pr_info(MODULE_NAME "%d: link-down — blocking ioctls, waking waiters\n",
             dev_id);
 
-        atomic_set(&dev->dev_state, DXRT_STATE_RECOVERING);
+        if (atomic_read(&dev->dev_state) != DXRT_STATE_PERM_FAIL)
+            atomic_set(&dev->dev_state, DXRT_STATE_RECOVERING);
         atomic_set(&dev->last_recovery_reason,
             DX_RECOVERY_REASON_LINK_FLAP);
 
@@ -470,7 +472,8 @@ void dxrt_link_event_notify(u32 dev_id, dx_pcie_link_event_t ev, void *data)
         dx_pcie_set_init_completed(dev_id);
 
         atomic_set(&dev->dev_state, DXRT_STATE_TRANSPORT_OK);
-        schedule_delayed_work(&dev->recovery_ready_work, 0);
+        mod_delayed_work(system_freezable_power_efficient_wq,
+                         &dev->recovery_ready_work, 0);
         break;
 
     default:
@@ -550,7 +553,8 @@ static void dxrt_kick_fw_reboot_recovery(struct dxdev *dev, uint32_t reason,
     dx_pcie_set_init_completed(dev_id);
 
     atomic_set(&dev->dev_state, DXRT_STATE_TRANSPORT_OK);
-    schedule_delayed_work(&dev->recovery_ready_work, 0);
+    mod_delayed_work(system_freezable_power_efficient_wq,
+                         &dev->recovery_ready_work, 0);
 }
 
 void dxrt_kick_cpu_reset_recovery(struct dxdev *dev)
@@ -590,19 +594,6 @@ void dxrt_kick_fw_update_recovery_nodlmsg(struct dxdev *dev)
 /* Late readiness watch                                               */
 /* ------------------------------------------------------------------ */
 
-/*
- * DLMSG area for paths outside an ioctl (sysfs, the late watch). dev->dl is
- * only refreshed by an ioctl or LINK_EV_UP, and a dx_dma unbind / hot-unplug
- * unmaps the BAR without LINK_EV_DOWN: look it up in dx_dma's device list,
- * which drops the device before its BARs go away (NULL once it is gone).
- */
-static dx_download_msg __iomem *dxrt_dl_area_live(struct dxdev *dev)
-{
-    if (!dev->dl)
-        return NULL;
-    return (dx_download_msg __iomem *)dx_pcie_get_dl_area(dev->id);
-}
-
 #define DXRT_LATE_READY_POLL_MS      1000u
 #define DXRT_LATE_READY_DROP_POLL_MS 20u   /* a warm reboot can take < 1 s */
 
@@ -619,13 +610,16 @@ static void dxrt_late_ready_work_fn(struct work_struct *work)
 {
     struct dxdev *dev = container_of(to_delayed_work(work),
         struct dxdev, late_ready_work);
+    struct dw_edma *dw __free(dx_pcie_io) = dx_pcie_io_begin(dev->id, NULL);
     dx_download_msg __iomem *dl;
     bool ready;
 
+    if (!dw || !dx_pcie_ready(dw))
+        return;
     if (atomic_read(&dev->recovery_epoch) != dev->late_ready_epoch ||
         atomic_read(&dev->dev_state) != DXRT_STATE_FW_HANG)
         return;
-    dl = dxrt_dl_area_live(dev);
+    dl = dx_pcie_get_dl_area(dev->id);
     if (!dl) {
         pr_info(MODULE_NAME "%d: late FW boot watch stopped: device gone\n", dev->id);
         return;
@@ -640,8 +634,8 @@ static void dxrt_late_ready_work_fn(struct work_struct *work)
 
     if (!ready || dev->late_need_drop) {
         if (time_before(jiffies, dev->late_ready_deadline)) {
-            schedule_delayed_work(&dev->late_ready_work,
-                msecs_to_jiffies(dev->late_need_drop ?
+            queue_delayed_work(system_freezable_power_efficient_wq,
+                &dev->late_ready_work, msecs_to_jiffies(dev->late_need_drop ?
                     DXRT_LATE_READY_DROP_POLL_MS : DXRT_LATE_READY_POLL_MS));
             return;
         }
@@ -663,7 +657,8 @@ static void dxrt_late_ready_work_fn(struct work_struct *work)
     /* The queued FW_HANG is stale now; a restarted dxrtd treats it as fatal. */
     dx_pcie_clear_event_response(dev->id);
     WRITE_ONCE(dev->late_ready, true);
-    schedule_delayed_work(&dev->recovery_ready_work, 0);
+    mod_delayed_work(system_freezable_power_efficient_wq,
+                     &dev->recovery_ready_work, 0);
 }
 
 static void dxrt_watch_late_ready(struct dxdev *dev, int epoch, bool need_drop)
@@ -677,7 +672,7 @@ static void dxrt_watch_late_ready(struct dxdev *dev, int epoch, bool need_drop)
         msecs_to_jiffies(dxrt_late_ready_window_ms);
     pr_info(MODULE_NAME "%d: watching DLMSG for a late FW boot (up to %ums)\n",
             dev->id, dxrt_late_ready_window_ms);
-    schedule_delayed_work(&dev->late_ready_work, 0);
+    mod_delayed_work(system_freezable_power_efficient_wq, &dev->late_ready_work, 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -695,8 +690,9 @@ void dxrt_recovery_ready_work_fn(struct work_struct *work)
     bool late;
     bool watch_late = false;
     bool late_need_drop = false;
+    struct dw_edma *dw __free(dx_pcie_io) = dx_pcie_io_begin(dev->id, NULL);
 
-    if (!dev)
+    if (!dw || !dx_pcie_ready(dw))
         return;
     if (atomic_read(&dev->dev_state) == DXRT_STATE_PERM_FAIL)
         return;
@@ -956,14 +952,18 @@ static ssize_t fw_v1_host_show(struct device *d, struct device_attribute *a,
                                char *buf)
 {
     struct dxdev *dev = dev_to_dxdev(d);
+    struct dw_edma *dw __free(dx_pcie_io) = NULL;
     dx_download_msg __iomem *dl;
     u32 flags;
 
     (void)a;
     if (!dev)
         return -ENODEV;
-    dl = dxrt_dl_area_live(dev);
-    if (!dl || !dx_dlmsg_rtos_up(dl))
+    dw = dx_pcie_io_begin(dev->id, NULL);
+    if (!dw || !dx_pcie_ready(dw))
+        return sysfs_emit(buf, "unknown\n");
+    dl = dx_pcie_get_dl_area(dev->id);
+    if (!dx_dlmsg_rtos_up(dl))
         return sysfs_emit(buf, "unknown\n");
     flags = dx_dlmsg_ready_flags(dl);
     if (flags == U32_MAX || !(flags & DX_DLMSG_READY_QUEUE_V2))
@@ -1004,13 +1004,9 @@ void dxrt_recovery_state_init(struct dxdev *dev)
 
 void dxrt_recovery_state_deinit(struct dxdev *dev)
 {
-    bool late, ready;
-
-    /* Each work can queue the other while it runs: repeat until neither was pending. */
-    do {
-        late = cancel_delayed_work_sync(&dev->late_ready_work);
-        ready = cancel_delayed_work_sync(&dev->recovery_ready_work);
-    } while (late || ready);
+    /* The workers can queue each other, including while teardown waits. */
+    disable_delayed_work_sync(&dev->late_ready_work);
+    disable_delayed_work_sync(&dev->recovery_ready_work);
 }
 
 int dxrt_sysfs_attach(struct dxdev *dev)
