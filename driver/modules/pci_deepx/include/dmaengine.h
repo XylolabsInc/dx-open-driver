@@ -17,7 +17,7 @@
 #include <linux/version.h>
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
-/* Linux 7.4 moved these exported DMAengine declarations to drivers/dma/dmaengine.h. */
+/* Modified 2026-12-23 by Jiyong Youn (hletrd), Xylolabs Inc.: Linux 7.4 moved these exported declarations. */
 int dma_async_device_register(struct dma_device *device);
 void dma_async_device_unregister(struct dma_device *device);
 #endif

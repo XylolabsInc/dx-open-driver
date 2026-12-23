@@ -10,7 +10,7 @@
 #include <linux/module.h>
 #include "dxrt_drv.h"
 #include "dxrt_version.h"
-
+/* Modified again by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-23. */
 /* Shorthand macros for dxrt_device_message_t (dev->msg) access */
 #define dx_msg_read32(dev, field) \
     dx_read32((dev)->msg, dxrt_device_message_t, field)

@@ -7,7 +7,7 @@
  *
  * Persistent user-buffer registry — see include/dx_buf_registry.h.
  */
-
+/* Modified again by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-15. */
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>

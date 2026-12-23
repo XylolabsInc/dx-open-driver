@@ -7,7 +7,7 @@
  *
  * Author: Taegyun An <atg@deepx.ai>
  */
-
+/* Modified again by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-15. */
 #ifndef _DX_PCIE_API_H
 #define _DX_PCIE_API_H
 

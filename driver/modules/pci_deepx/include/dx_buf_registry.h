@@ -16,7 +16,7 @@
  * A registered buffer pays that cost exactly once.  Every later transfer
  * reuses the cached sg_table and only performs cache maintenance.
  */
-
+/* Modified again by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-15. */
 #ifndef DX_BUF_REGISTRY_H
 #define DX_BUF_REGISTRY_H
 

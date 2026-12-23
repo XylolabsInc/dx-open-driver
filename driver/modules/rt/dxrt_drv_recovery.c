@@ -22,7 +22,7 @@
 #include <linux/jiffies.h>
 #include <linux/workqueue.h>
 #include <linux/delay.h>
-
+/* Modified again by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-23. */
 #include "dxrt_drv.h"
 #include "dx_sysfs_compat.h"	//DEEPX MODIFIED: 4.4 sysfs_emit compat
 #include "dxrt_recovery_cfg.h"

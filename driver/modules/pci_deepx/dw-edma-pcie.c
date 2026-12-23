@@ -11,7 +11,7 @@
 *
 * Author: Taegyun An <atg@deepx.ai>
 */
-
+/* Modified again by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-15. */
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/pci.h>

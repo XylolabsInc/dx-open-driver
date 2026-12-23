@@ -9,7 +9,7 @@
  */
 #ifndef __DXRT_DRV_H
 #define __DXRT_DRV_H
-
+/* Modified again by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-23. */
 #include <linux/types.h>
 #include <linux/version.h>
 #include <linux/cdev.h>

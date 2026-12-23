@@ -11,7 +11,7 @@
  *
  * Author: Taegyun An <atg@deepx.ai>
  */
-
+/* Modified again by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-15. */
 #ifndef _DW_EDMA_CORE_H
 #define _DW_EDMA_CORE_H
 
