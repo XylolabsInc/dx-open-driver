@@ -20,6 +20,8 @@ dx_open_rt --caps
 
 Run `--recover` before anything else. Don't reload `dxrt_driver` instead: that skips the DMA reset and the firmware restart.
 
+The driver waits up to `fw_reboot_ready_timeout_ms` (30,000) for the firmware after `--recover`, a firmware update or a CPU reset. If `--recover` itself times out, run it again. `dlmsg_ready_timeout_ms` is the general wait for the firmware's mailbox. Unloading `dxrt_driver` can take about 30 seconds while the firmware restarts.
+
 ## Held memory
 
 After a DMA transfer that could not be stopped, the driver keeps its memory until a later reset has found all channels idle, or until the card is removed.

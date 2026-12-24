@@ -10,6 +10,6 @@
 | [DMA and memory](dma-and-memory.md) | Buffers and transfer modes |
 | [Recovery and reset](recovery-and-reset.md) | `EIO`, `--recover`, unplugging |
 | [Testing](testing.md) | What ran, and how to repeat it |
-| [Changes from upstream](changes-from-upstream.md) | Our patches to DEEPX's driver |
+| [Changes from upstream](changes-from-upstream.md) | Our changes to DEEPX's driver |
 | [Licensing](licensing.md) | Licenses per file |
-| [Source and build scripts](../driver/README.md) | Scripts, build variables |
+| [Source and build scripts](../driver/README.md) | Folders, scripts, build options |

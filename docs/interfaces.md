@@ -7,7 +7,7 @@
 
 ## Execution ABI
 
-Defined in `dx_fast.h`. `EXEC_SYNC`, `EXEC_BATCH`, `EXEC_SUBMIT` and `EXEC_WAIT` take a slot number, the others a struct pointer.
+Defined in [`dx_fast.h`](../driver/modules/include/dx_fast.h). `EXEC_SYNC`, `EXEC_BATCH`, `EXEC_SUBMIT` and `EXEC_WAIT` take a slot number, the others a struct pointer.
 
 | ioctl | Request | What it does |
 | --- | --- | --- |
@@ -31,15 +31,20 @@ Defined in `dx_fast.h`. `EXEC_SYNC`, `EXEC_BATCH`, `EXEC_SUBMIT` and `EXEC_WAIT`
 
 ## Module parameters
 
+`queue_proto` selects DEEPX's request queue protocol: `1` (default) the old one, `2` the new one, `0` by firmware capability on the first request. The automatic choice holds for all cards until the module is unloaded; `queue/protocol` in the device directory shows it. The fast ioctls and the fast mapping return `EOPNOTSUPP` with the new protocol. After reloading with another `queue_proto`, run `--recover` before sending requests.
+
 Under `/sys/module/<module>/parameters/`:
 
 | Parameter | Default | Effect |
 | --- | --- | --- |
+| `dxrt_driver.fw_reboot_ready_timeout_ms` | `30000` | Wait for the firmware after `--recover`, a firmware update or a CPU reset |
+| `dxrt_driver.late_ready_window_ms` | `120000` | How long to go on watching after a firmware update or CPU reset ran into that timeout (`0` disables). `--recover` has no such watch: run it again |
+| `dxrt_driver.queue_proto` | `1` | Request queue protocol, see above |
 | `dxrt_driver.fast_opt` | `0x15f` | Fast-path switches. Bits 0 and 1: fewer register reads; 2: poll coherent DMA; 3: overlap input copy and queue lock; 4: poll the reply of a single graph; 6: high priority; 7: bound submit; 8: defer the enqueue acknowledgment; 9: polled SG |
 | `dxrt_driver.fast_bound` | `1` | Bound operation when bit 7 is set (needs a matching `SCHEDULE`) |
 | `dxrt_driver.fast_keepalive_us`, `fast_keepalive_cpu` | `0`, `-1` | Poll period and CPU after a call (`0` disables) |
 | `dxrt_driver.fast_qos_us` | `-1` | CPU wake-up latency limit while the fast window is mapped |
-| `dxrt_driver.fast_trace` | `0` | Write timestamps into the results page |
+| `dxrt_driver.fast_trace` | `0` | Write timestamps into the results page, layout in [`dx_fast_trace.h`](../driver/modules/include/dx_fast_trace.h) |
 | `dx_dma.fast_sg_max_blocks` | `32` | Largest polled SG transfer in blocks (up to 1,024; `0` disables) |
 | `dx_dma.dx_reg_max_pinned_mb` | `1024` | Pinned memory of all clients in MiB; `RLIMIT_MEMLOCK` applies as well |
 | `dxrt_driver.fast_fault`, `dx_dma.fast_dma_fault` | `0` | Provoke one fault, for tests |

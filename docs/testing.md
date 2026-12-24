@@ -3,11 +3,21 @@
 
 # Testing
 
-## 3.2.3
+## 3.3.0
+
+Both modules build without compiler warnings from the driver code on Ubuntu `7.0.0-48-generic` (GCC 15.2.0) and on mainline Linux 6.12.0 and 6.17.0 (GCC 14.3.0) and 7.4.0 (GCC 16.0.1 snapshot).
+
+With DKMS 3.2.2 on Ubuntu 26.04.1, these steps left the expected modules in place: install 3.2.3, upgrade to 3.3.0, go back, install 3.3.0 again, uninstall. `modprobe` and `rmmod` were stubs in that run.
+
+3.3.0 has not run on a card yet.
+
+Secure Boot is off on our PCs with a DX-M1, so nobody has enrolled a key or loaded the modules with it on. The commands in the [README](../README.md#secure-boot) that create the key ran in containers of Ubuntu 24.04 and 26.04 and Debian 12 and 13.
+
+## Earlier versions
 
 On a DX-M1 with firmware 2.8.1 and Linux `7.0.0-48-generic`, 3.2.3 gave byte-identical output of a known graph after two module loads and after one `--recover`. `--dma-test` was bit-exact, and Qwen3-1.7B gave the same tokens as 3.2.2 in 5 runs each. `strscpy` runs only if the card gets a single interrupt vector, which our PC doesn't do.
 
-3.1.0 stood twenty killed clients, faulty replies and abandoned transfers; the next session always worked. Polled SG, chains and freeing held memory after repeated faults have only run without a card.
+With 3.1.0 we killed twenty clients, forced error replies and abandoned transfers; the next session worked every time. The fault handling of polled SG and of chains has only run without a card. Freeing held memory after repeated faults has been reviewed but not run.
 
 Time per token with the fast path of 3.1.0, 128-token prompt, 128 greedy tokens, AMD Ryzen 5 9600X, firmware 2.7.6:
 

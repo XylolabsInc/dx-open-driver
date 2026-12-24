@@ -3,8 +3,8 @@
 
 # DX-M1 over Thunderbolt 3/4 and USB4
 
-Setup for a DX-M1 (`1ff4:0100`) in a PCIe-tunneling Thunderbolt or USB4 M.2
-enclosure. It installs [`dxm1-open` 3.2.3](../driver/README.md), a udev rule
+Setup for a DX-M1 (`1ff4:0000` or `1ff4:0100`) in a PCIe-tunneling Thunderbolt or USB4 M.2
+enclosure. It installs [`dxm1-open` 3.3.0](../driver/README.md), a udev rule
 that gives the `dxnpu` group access (mode `0660`) and keeps the link out of
 runtime power saving, and optionally authorizes the enclosure with `boltctl`.
 
@@ -16,6 +16,9 @@ about any that are missing:
 ```text
 pcie_aspm.policy=performance pcie_port_pm=off pci=realloc,hpmmiosize=64M,hpmmioprefsize=512M,hpbussize=0x20
 ```
+
+If Secure Boot is on (`mokutil --sb-state`), [enroll the DKMS key](../README.md#secure-boot)
+first. Otherwise the installer unloads the old driver and the new one can't load.
 
 Find the enclosure UUID with `boltctl list`, stop all DX-M1 clients, and run
 one of these from the repository root:
@@ -44,6 +47,8 @@ such as `0000:05:00.0` when more than one DX-M1 is attached. Stop all clients
 before unplugging the enclosure; after it comes back, clients must open the
 device again.
 
+The rule sets the group of `/dev/dxrt*` and `/dev/dx_dma*` to `dxnpu` for every card and overrides earlier site rules. Add your users to `dxnpu`, or set your own group with `:=` in a rule file that sorts before `99-`.
+
 ## License
 
-Kernel patch: `GPL-2.0-only`. Scripts and udev rule: `Apache-2.0`. See [NOTICE](../NOTICE).
+Kernel driver: `GPL-2.0-only`. Scripts and udev rule: `Apache-2.0`. See [NOTICE](../NOTICE).

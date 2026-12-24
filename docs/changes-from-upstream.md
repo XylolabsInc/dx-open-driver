@@ -3,17 +3,28 @@
 
 # Changes from upstream
 
-[`prepare.sh`](../driver/prepare.sh) copies [DEEPX v2.7.0](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.0) and applies these patches in order. The message ioctl is unchanged.
+`driver/modules` started as a copy of [DEEPX v2.7.1](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.1) without `pci_deepx/README.md`; all other files were unchanged. Each change is a commit of its own. Up to v0.1.3 they were patches with the same numbers on DEEPX v2.7.0 ([patches in v0.1.3](https://github.com/XylolabsInc/dx-open-driver/tree/v0.1.3/driver/patches)). The message ioctl is unchanged.
 
-| Patch | What and why |
-| --- | --- |
-| [0001](../driver/patches/0001-dxm1-thunderbolt-usb4-resilience.patch) | Survive unplugging: open files keep a reference to the device but not to its registers and DMA memory; removal wakes waiting calls and stops DMA first. Restore the PCI settings after a link loss and keep the card powered. |
-| [0002](../driver/patches/0002-dxm1-exec.patch) | Add a shared DMA window, plans, `EXEC_SYNC` and `EXEC_BATCH` (ABI 3). |
-| [0003](../driver/patches/0003-dxm1-dispatch-latency.patch) | Poll small DMA transfers and replies, overlap the input copy with the queue lock and read fewer registers, for less time per call. |
-| [0004](../driver/patches/0004-dxm1-v32-window-async-pdma.patch) | Add a window of up to 4 MiB, polled SG, `EXEC_SUBMIT`/`EXEC_WAIT` and `EXEC_CHAIN` (ABI 4). |
-| [0005](../driver/patches/0005-dxm1-v32-abi3-cap-sg-blocks.patch) | Keep reporting 1 MiB to ABI 3 callers. Add a limit for polled SG blocks. |
-| [0006](../driver/patches/0006-dxm1-v32-sg-opt-in.patch) | Polled SG only on request, with blocks of up to 1 MiB. Large window requests fail quickly when memory is fragmented. |
-| [0007](../driver/patches/0007-dxm1-v32-no-lockout.patch) | A wrong or late reply ends only its own session. Fence the card only if a request may still be running. |
-| [0008](../driver/patches/0008-dxm1-v32-free-held-dma.patch) | Free the memory of an abandoned transfer after a later reset or when the card is removed. |
-| [0009](../driver/patches/0009-dxm1-v32-reclaim-hardening.patch) | Keep that memory if the channel state can't be read. Clear open acknowledgments after a link recovery. Return `ENODEV` if a doorbell fails. |
-| [0010](../driver/patches/0010-dxm1-kernel-7.3-and-high-queue.patch) | Replace `strncpy`, which Linux 7.2 and later no longer have, with `strscpy`. Set the address of the high-priority queue, which `--recover` had written to a wrong place. |
+| Change | Date | What and why |
+| ---: | --- | --- |
+| 1 | 2026-12-13 | Survive unplugging: open files keep a reference to the device but not to its registers and DMA memory; removal wakes waiting calls and stops DMA first. Restore the PCI settings after a link loss and keep the card powered. |
+| 2 | 2026-12-14 | Add a shared DMA window, plans, `EXEC_SYNC` and `EXEC_BATCH` (ABI 3). |
+| 3 | 2026-12-14 | Poll small DMA transfers and replies, overlap the input copy with the queue lock and read fewer registers, for less time per call. |
+| 4 | 2026-12-14 | Add a window of up to 4 MiB, polled SG, `EXEC_SUBMIT`/`EXEC_WAIT` and `EXEC_CHAIN` (ABI 4). |
+| 5 | 2026-12-15 | Keep reporting 1 MiB to ABI 3 callers. Add a limit for polled SG blocks. |
+| 6 | 2026-12-15 | Polled SG only on request, with blocks of up to 1 MiB. Large window requests fail quickly when memory is fragmented. |
+| 7 | 2026-12-15 | An error reply ends only its own session. Each reply has its own time limit of 3 s; the card is fenced only if a request may still be running. |
+| 8 | 2026-12-15 | Free the memory of an abandoned transfer after a later reset or when the card is removed. |
+| 9 | 2026-12-15 | Keep that memory if the channel state can't be read. Clear open acknowledgments after a link recovery. Return `ENODEV` if a doorbell fails. |
+| 10 | 2026-12-22 | Replace `strncpy`, which Linux 7.2 and later no longer have, with `strscpy`. Set the address of the high-priority queue. Without it, `--recover` wrote to a wrong address on the card. |
+
+Adapted to v2.7.1 on 2026-12-23:
+
+- The driver uses DEEPX's old request queue protocol by default. DEEPX's own default picks the protocol by firmware capability and decides again after a recovery; here the automatic choice is made once per module load. The execution ioctls and the fast mapping refuse the new protocol.
+- The late readiness watch and the `fw_v1_host` attribute hold a live PCI binding. Unloading stops both readiness workers and keeps them from being queued again.
+- The two firmware waits in `--recover` end when the card is unplugged or another recovery starts, and leave the newer state alone.
+- The readiness workers pause while the system is suspended.
+- A link loss is also handled after a permanent failure; the card stays marked as failed.
+- `dmaengine.h` declares two functions that Linux 7.4 moved to a private header.
+
+Removed on 2026-12-23, because the DX-M1 build never used them: the `DEVICE=v3` build with its source files and register headers, build options for files that DEEPX doesn't publish, and DEEPX's own build and install scripts.

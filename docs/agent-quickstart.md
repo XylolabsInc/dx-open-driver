@@ -16,17 +16,17 @@ Start it in an empty folder.
 - Ask the user before you use sudo, install or load a driver, or open a card.
 - Read [README.md](../README.md) and [AGENTS.md](../AGENTS.md) first. The steps below clone the repository themselves; git may warn that the release tag "is not a commit", which is harmless.
 - Run the prerequisite checks. If something is missing, tell the user and ask before you install it. If not, carry on without asking. Skip everything marked "needs the device" unless the user wants to use a card.
-- Follow [Steps](#steps) with the release they name, as far as the smoke test. It applies the patches to a fresh copy of the upstream driver and installs nothing. Stop there; the rest of the page is for later requests. The last output line should be:
+- Follow [Steps](#steps) with the release they name, as far as the smoke test. Stop there; the rest of the page is for later requests. The last output line should be:
 
   ```text
-  PACKAGE_VERSION="3.2.3"
+  ok prepare
   ```
 
 - Show the user the real output, say whether it matches, and list what you installed and where.
 
 ## What to ask for next
 
-- "Build the two modules for my running kernel and show me where they are."
+- "Build the modules for my running kernel and show me where they are."
 - "Install the driver, then read the firmware version of my card."
 
 Installing needs root, a DX-M1 and every program that uses the card stopped. [AGENTS.md](../AGENTS.md) has the rules for working on the code.
@@ -48,29 +48,25 @@ lspci -d 1ff4:                                # needs the device: one line per D
 ```
 
 On Ubuntu, `sudo apt install dkms git build-essential "linux-headers-$(uname -r)" kmod psmisc pciutils`
-installs the missing tools. We test with card firmware 2.7.6 and 2.8.1; read it after
-the install below.
+installs the missing tools. Earlier releases ran with card firmware 2.7.6 and 2.8.1.
+Read the firmware version after the install below.
 
-Clone the `v0.1.3` release and DEEPX's upstream driver at its pinned
-`v2.7.0` tag:
+Clone the `v0.2.0` release. Nothing after this step needs the network:
 
 ```sh
-git clone --depth 1 --branch v2.7.0 https://github.com/DEEPX-AI/dx_rt_npu_linux_driver.git
-export DX_SOURCE="$PWD/dx_rt_npu_linux_driver"
-git clone --branch v0.1.3 --depth 1 https://github.com/XylolabsInc/dx-open-driver.git
+git clone --branch v0.2.0 --depth 1 https://github.com/XylolabsInc/dx-open-driver.git
 cd dx-open-driver
 ```
 
-Smoke test without root, a card or kernel headers. It copies the upstream
-tree and applies the ten patches in `driver/patches/` with
-`git apply --check --whitespace=error-all`, stopping at the first failure:
+Smoke test without root, a card or kernel headers. It checks that the version
+lines agree, that every object in the Kbuild files has a source and that the source
+copies into an empty folder as DKMS gets it:
 
 ```sh
-out=$(mktemp -d) && bash driver/prepare.sh "$out" && grep '^PACKAGE_VERSION' "$out/dkms.conf"
+bash tests/source-tree.sh
 ```
 
-Expected output: `PACKAGE_VERSION="3.2.3"`. The patched tree is in the folder
-`echo "$out"` prints; delete it when you are done.
+Expected output: `ok versions`, `ok sources`, `ok prepare`.
 
 Module build. It needs the headers for the running kernel, but no root and
 no card:
@@ -85,12 +81,17 @@ for another installed kernel, pass its release as the second argument:
 empties `DIR` and runs the same build.
 
 Install and check (needs root and the device). If `fuser` prints a PID, stop
-that client first; without `sudo` it misses other users' processes.
+that client first; without `sudo` it misses other users' processes. If
+`mokutil --sb-state` prints `SecureBoot enabled`, [enroll the DKMS key](../README.md#secure-boot)
+before `sudo ./install.sh`. Otherwise the installer unloads the old driver and
+the new one can't load.
 
 ```sh
 sudo fuser /dev/dxrt* /dev/dx_dma*
-sudo env DX_SOURCE="$DX_SOURCE" ./install.sh
-./install.sh --status   # module: dx_dma loaded, module: dxrt_driver loaded, then the /dev/dxrt* nodes
+mokutil --sb-state        # if it prints SecureBoot enabled, enroll the key first
+./install.sh --dry-run    # lists other driver versions, changes nothing
+sudo ./install.sh
+./install.sh --status   # dxm1-open/3.3.0 ... installed, both modules loaded, then the device nodes
 dx_open_rt --info       # from dx-open-runtime; firmware and device memory, e.g. fw=2.7.6
 dx_open_rt --caps       # execution ABI and limits
 dx_open_rt --dma-test   # 4 MiB bit-exact write_GB/s=... read_GB/s=...
@@ -105,16 +106,16 @@ needs no root and exits 0 with or without a card.
 
 Common failures:
 
-- `Run as root (sudo ./install.sh ...).` → run `sudo env DX_SOURCE="$DX_SOURCE" ./install.sh`.
+- `Run as root (sudo ./install.sh ...).` → run `sudo ./install.sh`.
 - `Install kernel headers for <release>` (install) or `Kernel configuration is invalid.` (build) → `sudo apt install "linux-headers-$(uname -r)"`.
 - `Active client holds /dev/dxrt0. Close all DX-M1 clients first.` → stop the PID from `sudo fuser /dev/dxrt0` and rerun.
-- `Expected <DX_SOURCE>/modules/rt/dxrt_drv.c (DEEPX-AI/dx_rt_npu_linux_driver v2.7.0).` → point `DX_SOURCE` at a `v2.7.0` checkout.
+- `/usr/src/dxm1-open-3.3.0 holds another build of dxm1-open 3.3.0` or `its source folder ... is missing` → run the commands that the installer prints, then install again.
 - `Build directory must be empty` → pass a new `mktemp -d` directory.
+- `modprobe` refuses the modules and `mokutil --sb-state` says `SecureBoot enabled` → [enroll the DKMS key](../README.md#secure-boot), then run `sudo ./install.sh` again.
 - `EIO` on every client after a firmware timeout → [recover the card](../README.md#recover-from-eio); do not reload `dxrt_driver`.
 
 Outputs:
 
-- `driver/prepare.sh OUT` writes the patched `modules/` tree, `dkms.conf` and `release.ver` to `OUT`.
+- `driver/prepare.sh OUT` copies `modules/`, `dkms.conf`, `release.ver` and the license files to `OUT`.
 - `driver/build.sh OUT` adds `OUT/dx_dma.ko` and `OUT/dxrt_driver.ko`.
-- `install.sh` puts the DKMS source in `/usr/src/dxm1-open-3.2.3` and the modules under `/lib/modules/$(uname -r)/updates/dkms/` (it prints their paths at the end). DKMS keeps its build log in `/var/lib/dkms/dxm1-open/3.2.3/build/make.log`. The device nodes are `/dev/dxrt*` and `/dev/dx_dma*`.
-- Without `DX_SOURCE` or DEEPX's `/usr/src/dxrt-driver-dkms-2.7.0-2` tree, the scripts clone upstream into `${TMPDIR:-/tmp}/dx-upstream-v270.*` and delete it on exit.
+- `install.sh` puts the DKMS source in `/usr/src/dxm1-open-3.3.0` and the modules under `/lib/modules/$(uname -r)/updates/dkms/` (it prints their paths at the end). DKMS keeps its build log in `/var/lib/dkms/dxm1-open/3.3.0/build/make.log`. It writes `/etc/modprobe.d/dx_dma.conf` if that file is missing. The device nodes are `/dev/dxrt*`; a debug build also creates `/dev/dx_dma*`.
