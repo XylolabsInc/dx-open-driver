@@ -23,7 +23,15 @@ and builds the `dx_dma` and `dxrt_driver` modules. DEEPX's `libdxrt.so` keeps
 working, and [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime)
 uses the extra execution ioctls.
 
-## Quickstart for humans
+## Quickstart with agents
+
+Give your coding agent this prompt:
+
+```text
+Set up https://github.com/XylolabsInc/dx-open-driver by following its docs/agent-quickstart.md
+```
+
+## Slowstart for humans
 
 You need a DX-M1, Linux 6.12 or newer (check with `uname -r`) and root. Stop every program that uses the card first. On Ubuntu or Debian:
 
@@ -59,21 +67,7 @@ echo 'softdep dx_dma post: dxrt_driver' | sudo tee /etc/modprobe.d/dx_dma.conf
 
 To use the card without root, add the [udev rule](#device-permissions). Then install [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime) and read the firmware version with `dx_open_rt --info`.
 
-For a Thunderbolt or USB4 enclosure, see [thunderbolt-linux/README.md](thunderbolt-linux/README.md). [driver/README.md](driver/README.md) lists the patches and build variables.
-
-## Quickstart for agents
-
-Start your coding agent in an empty folder and paste this:
-
-```text
-Set up https://github.com/XylolabsInc/dx-open-driver for me.
-Read README.md, AGENTS.md and docs/agent-quickstart.md there first, then follow
-docs/agent-quickstart.md. Show me the real output of the smoke test. It should end with:
-PACKAGE_VERSION="3.2.3"
-Ask me before you use sudo, install a driver or open a card.
-```
-
-[docs/agent-quickstart.md](docs/agent-quickstart.md) has the host checks, install steps with fixed versions and fixes for common errors.
+For a Thunderbolt or USB4 enclosure, see [thunderbolt-linux/README.md](thunderbolt-linux/README.md). [driver/README.md](driver/README.md) lists the patches and build variables, and [docs/agent-quickstart.md](docs/agent-quickstart.md) the common failures.
 
 ## Device permissions
 
