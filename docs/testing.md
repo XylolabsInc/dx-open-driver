@@ -1,44 +1,34 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only
      Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
 
-# Driver testing
+# Testing
 
-## Patch verification
+## 3.2.3
 
-| Patches | Method and result |
-| --- | --- |
-| 0001 | Clean apply; normal and `DX_DEBUG_FS` builds on Linux `7.0.0-48-generic`; symbol, shell, and udev checks. Physical hotplug outside scope. |
-| 0002 | Direct PCIe DX-M1 (firmware 2.7.6): four module loads passed byte-exact checks across legacy DX-RT, coherent, and 3-channel batched paths (all three channels observed). |
-| 0003 | Silicon paired dispatch/decode timing; twenty `SIGKILL` runs, error replies on both reply paths, two abandoned transfers/direction; every next session passed on call 1. |
-| 0004 | 3.2.0 builds on Linux `7.0.0-48-generic`; offline UBSan harness (reordering, bad/dup waits, refill, close drain, chains, SG fallback/quarantine) and emulated endpoint (ENOMEM, byte parity). |
-| 0005 to 0009 | Clean nine-patch apply on v2.7.0; static review of ABI 3/4 caps, opt-in/bounded SG, error retirement and lock release, reset ordering, failed status reads, ACK cleanup. Live repeat-fault/reclaim open. |
-| 0010 | DX-M1 with firmware 2.8.1 on Linux `7.0.0-48-generic`, 8 MSI vectors: known-good graph byte-exact after two module loads and after one `--recover`; `--dma-test` bit-exact; Qwen3-1.7B, 128-token prompt and 64 tokens, same tokens as 3.2.2 in 5 runs each. `strscpy` runs only with a single MSI vector, so the card test did not reach it. `make test-driver` checks the queue address, both doorbells and that no `strncpy` call is left. |
+On a DX-M1 with firmware 2.8.1 and Linux `7.0.0-48-generic`, 3.2.3 gave byte-identical output of a known graph after two module loads and after one `--recover`. `--dma-test` was bit-exact, and Qwen3-1.7B gave the same tokens as 3.2.2 in 5 runs each. `strscpy` runs only if the card gets a single interrupt vector, which our PC doesn't do.
 
-Links: [changes-from-upstream.md](changes-from-upstream.md), [3.1.0 patch from the fault test, in v0.1.0](https://github.com/XylolabsInc/dx-open-driver/blob/v0.1.0/driver/patches/0003-dxm1-dispatch-latency.patch).
+3.1.0 stood twenty killed clients, faulty replies and abandoned transfers; the next session always worked. Polled SG, chains and freeing held memory after repeated faults have only run without a card.
 
-## Dispatch latency
+Time per token with the fast path of 3.1.0, 128-token prompt, 128 greedy tokens, AMD Ryzen 5 9600X, firmware 2.7.6:
 
-3.1.0 measurements on AMD Ryzen 5 9600X (6C/12T), AMD B850, 64 GB (2x32 GB) DDR5-5200, 2 TB NVMe SSD (PCIe 5.0 x4, 32 GT/s), Ubuntu 26.04.1 LTS (Linux 7.0.0-48-generic), DEEPX DX-M1 (4 GB, PCIe 3.0 x4, 8 GT/s), firmware 2.7.6, byte-identical outputs. Per call: 8 LFM3-1.7B layer graphs, 300 calls each, 100 µs gap, wall minus firmware time, median of 3 alternating rounds. Decode: 128-token prompt, 128 greedy tokens, MTP off, 3 alternating pairs.
-
-| Setting | µs per call | LFM3-1.7B ms/token | Qwen3-0.6B ms/token |
-| --- | ---: | ---: | ---: |
-| `fast_opt=0` (3.0.0 sequence) | 116.8 | 55.72 | 29.86 |
-| default `0x15f` | 71.7 | 52.16 | 25.80 |
-| default + `fast_keepalive_us=10 fast_keepalive_cpu=11` | 69.4 | n/a | n/a |
+| Setting | LFM3-1.7B | Qwen3-0.6B |
+| --- | ---: | ---: |
+| `fast_opt=0` | 55.72 ms | 29.86 ms |
+| default | 52.16 ms | 25.80 ms |
 
 ## Reproduce the checks
 
-Build without installing as in the [agent quickstart](agent-quickstart.md). Record kernel release, DKMS version, `--info` firmware, capabilities, and graph files on a reserved, idle DX-M1 ([runtime probe docs](https://github.com/XylolabsInc/dx-open-runtime/blob/main/tools/README.md#dx-m1-dispatch-benchmark)).
+`make test` and `make test-driver` need no card. The probes below need an idle DX-M1 and the [runtime's tools](https://github.com/XylolabsInc/dx-open-runtime/blob/main/tools/README.md).
 
-| Probe | Pass condition |
+| Probe | Pass |
 | --- | --- |
-| `dx_open_rt --info`, `--caps`, `--dma-test` | Expected accelerator, ABI limits, clean DMA round trip |
-| `map_probe 20` | Twenty fresh fds map ABI 3 size (`<= 1 MiB`); `ENOMEM` allowed on separate ABI 4 max-size attempt |
-| `dispatch_bench --async --batch 5 graph.dxnn` | Output matches sync run byte for byte, including batch refill |
-| `dispatch_bench --async --teardown long-graph.dxnn` | Fresh sessions succeed after mapped fd close and `SIGKILL` of active submitter |
-| `dispatch_bench --window-4m --async medium.dxnn` | With trace + coherent polling, graph fits mapping and both directions report polled blocks |
-| `dispatch_bench --sg --async large.dxnn` | Transfer `> 4 MiB` within SG cap; both directions report polled blocks and match dmaengine (`--huge` if fragmented) |
-| `chain_test first.dxnn next.dxnn` | Matches sequential host-mediated calls (compatible layouts + byte counts); rejects invalid chains |
-| `chain_test --expect-fault first.dxnn next.dxnn` | Dedicated board with `fast_fault=1`: `EPROTO` then `EIO` on same fd; fresh session succeeds |
+| `dx_open_rt --info`, `--caps`, `--dma-test` | Card and limits as expected, transfer without errors |
+| `map_probe 20` | Twenty mappings of the ABI 3 size; `ENOMEM` is allowed for the ABI 4 size |
+| `dispatch_bench --async --batch 5 graph.dxnn` | Output equals the synchronous run |
+| `dispatch_bench --async --teardown long-graph.dxnn` | New sessions work after a closed file and a killed client |
+| `dispatch_bench --window-4m --async medium.dxnn` | Both directions report polled blocks |
+| `dispatch_bench --sg --async large.dxnn` | The same for a transfer above 4 MiB (`--huge` if memory is fragmented) |
+| `chain_test first.dxnn next.dxnn` | Output equals separate calls; invalid chains are refused |
+| `chain_test --expect-fault first.dxnn next.dxnn` | With `fast_fault=1`: `EPROTO`, then `EIO` on the same file; a new session works |
 
-Recovery regression: `--recover`, then `--info`, then byte-exact inference. Enclosure check: [hotplug verifier](../thunderbolt-linux/README.md#verify).
+After a change to recovery: `--recover`, `--info`, then a graph with known output. Enclosures: [hotplug check](../thunderbolt-linux/README.md#verify).

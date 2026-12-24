@@ -127,9 +127,7 @@ reboot. See [recovery and reset](docs/recovery-and-reset.md).
 
 | dxm1-open | Execution ABI | dx-open-runtime |
 | --- | --- | --- |
-| 3.0.0 | 3 (`EXEC_SYNC`, `EXEC_BATCH`) | Synchronous |
-| 3.1.0 | 3 (lower dispatch latency) | Synchronous |
-| 3.2.2, 3.2.3 | 3 + ABI 4 (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) | Synchronous `Session` by default; opt-in `--async-reap`, `Session::run_chain`, and `dx_uapi` probes |
+| 3.2.3 | 3 + ABI 4 (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) | Synchronous `Session` by default; opt-in `--async-reap`, `Session::run_chain`, and `dx_uapi` probes |
 
 ## Documentation
 

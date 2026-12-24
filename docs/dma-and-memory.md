@@ -3,24 +3,20 @@
 
 # DMA and memory
 
-Plan command, weight, and activation offsets are relative to the DRAM base from `IDENTIFY`. Mapping at file offset 0 allocates host DMA storage (page 0 holds results and optional trace records). Zero host addresses select the coherent area after page 0; nonzero addresses reference exact-length registered buffers on the same fd ([patch 0002](../driver/patches/0002-dxm1-exec.patch)).
+Offsets in a plan are relative to the DRAM base from `IDENTIFY`. `mmap` at file offset 0 allocates the DMA window; page 0 holds results and trace records. A host address of 0 selects the window after page 0, any other address must be a registered buffer of the same file and the same length.
 
 ## Choosing storage
 
-| Storage | Ownership and limits |
+| Storage | Use and limits |
 | --- | --- |
-| Coherent window | Shared, read/write, non-executable `mmap`; page-rounded allocation requiring exclusive device use and coherent DMA. Size for results, input, and returned output span. |
-| Registered user buffers | Register before `mmap`; driver pins/maps pages for the given direction and enforces fd owner and exact transfer extent. Results-only `mmap` suffices when all plans use registered buffers. Charged to `RLIMIT_MEMLOCK` and driver registration caps. |
-| Legacy per-transfer mapping | Unregistered user buffers on `DXRT_IOCTL_MESSAGE`, mapped per transfer. |
+| Coherent window | Shared, read/write `mmap`. Size it for results, input and returned output. 1 MiB with ABI 3, up to 4 MiB with ABI 4. On `ENOMEM` use a smaller window or registered buffers |
+| Registered user buffers | Register before `mmap`. Pinned for one direction; owner and length must match. A window for results alone is enough if all plans use them. Counts against `RLIMIT_MEMLOCK` |
+| Unregistered buffers | Only with `DXRT_IOCTL_MESSAGE`, mapped for each transfer |
 
-Enforced in [patch 0002](../driver/patches/0002-dxm1-exec.patch) and [patch 0004](../driver/patches/0004-dxm1-v32-window-async-pdma.patch). `FAST_CAPS` stays at 1 MiB; `FAST_CAPS_V2` reports 4 MiB with a no-retry allocator, so ABI 4 callers fall back to smaller windows or registered I/O on `ENOMEM` ([patch 0006](../driver/patches/0006-dxm1-v32-sg-opt-in.patch)).
+In a batch the input is copied once. Reserve the full output area of every graph on the card, also if the host reads less.
 
-In a shared-input batch, input copies once. Each graph shares the start offset with a larger declared input extent so its output follows earlier output arenas; D2H covers gaps through the last graph's valid output extent. Reserve full device output arenas even when host reads less. DX-M1 batch runs matched serial outputs byte for byte ([patch 0002](../driver/patches/0002-dxm1-exec.patch), [testing.md](testing.md)).
+## Transfer modes
 
-## Copy engines and fallback
+Small transfers from the window are polled on DMA channel 0; registered buffers go through the kernel's dmaengine. `fast_opt` bit 9 polls registered buffers too, in blocks of up to 1 MiB and up to 32 MiB per direction. If a channel is busy or there are too many blocks, the driver uses dmaengine instead.
 
-By default, small coherent transfers program and poll eDMA channel 0 directly (sharing run and ownership locks with dmaengine), while registered buffers use dmaengine.
-
-Setting `fast_opt` bit 9 enables polled SG for registered buffers (coalescing adjacent segments, splitting at 1 MiB within segment limits, up to 32 MiB per direction). Busy channels or excessive block counts fall back to dmaengine before the first doorbell; partial failures abort without replay. Trace words 37 and 38 count H2D and D2H polled blocks (`0` means skipped or dmaengine; [patch 0003](../driver/patches/0003-dxm1-dispatch-latency.patch), [patch 0004](../driver/patches/0004-dxm1-v32-window-async-pdma.patch), [patch 0006](../driver/patches/0006-dxm1-v32-sg-opt-in.patch)).
-
-On a failed stop, the driver retains the coherent window or quarantines the registration (still pinned/charged, hidden from lookup) past file close until the engine is safe ([recovery-and-reset.md](recovery-and-reset.md#held-memory)).
+If a transfer can't be stopped, its memory stays pinned after the file is closed until the engine is safe ([held memory](recovery-and-reset.md#held-memory)).

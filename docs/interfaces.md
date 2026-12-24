@@ -3,44 +3,43 @@
 
 # Driver interfaces
 
-Character device: `/dev/dxrtN`. Legacy `DXRT_IOCTL_MESSAGE` (`0x40184400`) carries `IDENTIFY`, `SCHEDULE`, transfers, buffer registration, request submit/read, and `RECOVERY` ([upstream `dxrt_drv.h`](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/blob/v2.7.0/modules/include/dxrt_drv.h), [patch 0002](../driver/patches/0002-dxm1-exec.patch)). Fast ioctls share the same fd.
+`/dev/dxrtN` takes DEEPX's message ioctl `DXRT_IOCTL_MESSAGE` (`0x40184400`), unchanged, and the fast ioctls below.
 
 ## Execution ABI
 
-Defined in patched `modules/include/dx_fast.h` (mirrored in [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime)). `EXEC_SYNC`, `EXEC_BATCH`, `EXEC_SUBMIT`, and `EXEC_WAIT` take an integer slot; capability, plan, and chain calls take struct pointers.
+Defined in `dx_fast.h`. `EXEC_SYNC`, `EXEC_BATCH`, `EXEC_SUBMIT` and `EXEC_WAIT` take a slot number, the others a struct pointer.
 
-| ioctl | Request | Contract |
+| ioctl | Request | What it does |
 | --- | --- | --- |
-| `FAST_CAPS` | `0x80184440` | ABI 3: up to 32 graphs/plan, 1,024 slots, 1 MiB mapping (results included), max 2,000 µs spin, 3 channels on DX-M1 |
-| `FAST_PLAN` | `0x43284441` | Install plan (offsets, extents, I/O selection, spin budget) |
-| `EXEC_SYNC` | `0x4442` | Run one graph synchronously |
-| `EXEC_BATCH` | `0x4443` | Run independent graphs with one shared input; publish results in plan order |
-| `FAST_CAPS_V2` | `0x80184444` | ABI 4: feature bits, mapping cap, SG byte/block caps, chain length |
-| `EXEC_SUBMIT` | `0x4445` | Finish H2D, post up to 3 graphs, return |
-| `EXEC_WAIT` | `0x4446` | Match submitted slot, retire replies, refill batch, finish D2H, publish results |
-| `EXEC_CHAIN` | `0x40244447` | Run 2 to 8 single-graph plans in sequence with intermediates in device memory |
+| `FAST_CAPS` | `0x80184440` | ABI 3 limits: 32 graphs per plan, 1,024 slots, 1 MiB mapping with results, 2,000 µs spin, 3 channels |
+| `FAST_PLAN` | `0x43284441` | Install a plan: offsets, sizes, inputs and outputs, spin time |
+| `EXEC_SYNC` | `0x4442` | Run one graph |
+| `EXEC_BATCH` | `0x4443` | Run independent graphs with one shared input; results in plan order |
+| `FAST_CAPS_V2` | `0x80184444` | ABI 4 features and limits: mapping size, SG bytes and blocks, chain length |
+| `EXEC_SUBMIT` | `0x4445` | Copy the input, post up to 3 graphs, return |
+| `EXEC_WAIT` | `0x4446` | Wait for the submitted slot, copy the output, publish results |
+| `EXEC_CHAIN` | `0x40244447` | Run 2 to 8 single-graph plans in a row, with intermediate data on the card |
 
-ABI 3 always advertises the 1 MiB cap. ABI 4 is optional (bits 0, 1, 2 = async, polled SG, chains; stay on ABI 3 on `EINVAL`, `ENOTTY`, or `EOPNOTSUPP`; bit 1 sets only when `fast_opt` bit 9 is set and effective SG block cap `> 0`; [patch 0009](../driver/patches/0009-dxm1-v32-reclaim-hardening.patch), [patch 0005](../driver/patches/0005-dxm1-v32-abi3-cap-sg-blocks.patch)).
-
-Only one job may be outstanding per file (`EBUSY` on plan update, another exec, or scheduler delete; `EINVAL` on a mismatched wait slot leaves the job intact). Read 40-byte result records in page 0 only after completion; device-wide `req_id` and per-session matching handle out-of-order replies.
-
-Chains inspect every plan before DMA: the producer sets `SKIP_OUT`, the consumer sets `SKIP_IN`, interior steps set both, and each link requires matching offset, byte count, and tensor layout ([patch 0004](../driver/patches/0004-dxm1-v32-window-async-pdma.patch), [patch 0007](../driver/patches/0007-dxm1-v32-no-lockout.patch)).
+- Use ABI 4 only if `FAST_CAPS_V2` succeeds; on `EINVAL`, `ENOTTY` or `EOPNOTSUPP` stay on ABI 3. Feature bits 0, 1 and 2 stand for async, polled SG and chains. Bit 1 needs `fast_opt` bit 9 and an SG block limit above 0.
+- One job per open file. While it runs, a plan update, another run or a scheduler delete returns `EBUSY`. `EXEC_WAIT` with the wrong slot returns `EINVAL` and leaves the job alone.
+- Results are 40-byte records in page 0 of the mapping. Read them only after completion.
+- In a chain, the producer sets `SKIP_OUT`, the consumer `SKIP_IN` and steps in between both. Offset, byte count and tensor layout of each link must match.
 
 ## Sysfs
 
-[verify-thunderbolt-hotplug.sh](../thunderbolt-linux/verify-thunderbolt-hotplug.sh) reads PCI binding and `/sys/bus/pci/devices/<BDF>/` (`resource`, `msi_irqs`, `current_link_speed`, `current_link_width`, `power/control`, `power/runtime_status`, `d3cold_allowed`), and waits for `ready` in `/sys/class/dxrt/dxrtN/recovery/link_state`. That group also exposes read-only `recovery_count`, `recovery_fail_count`, `last_recovery_jiffies`, `last_recovery_reason`, and `config` ([upstream recovery attributes](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/blob/v2.7.0/modules/rt/dxrt_drv_recovery.c#L765)). udev assigns group `dxnpu`, mode `0660` ([enclosure setup](../thunderbolt-linux/README.md)).
+`/sys/class/dxrt/dxrtN/recovery/` has `link_state`, `recovery_count`, `recovery_fail_count`, `last_recovery_jiffies`, `last_recovery_reason` and `config`, all read-only.
 
 ## Module parameters
 
-Under `/sys/module/<module>/parameters/` (module-wide; keep defaults during benchmarks; [patch 0003](../driver/patches/0003-dxm1-dispatch-latency.patch), [patch 0006](../driver/patches/0006-dxm1-v32-sg-opt-in.patch)):
+Under `/sys/module/<module>/parameters/`:
 
-| Module and parameter | Default | Effect |
+| Parameter | Default | Effect |
 | --- | --- | --- |
-| `dxrt_driver.fast_opt` | `0x15f` | Bits 0/1 cut submit/reply MMIO; bit 2 polls coherent DMA; bit 3 overlaps H2D and queue lock; bit 4 polls single-graph reply slot; bit 6 sets high priority; bit 7 enables bound submit; bit 8 defers enqueue ACK wait; bit 9 enables polled SG (`0` = 3.0.0 sequence) |
-| `dxrt_driver.fast_bound` | `1` | Bound op when bit 7 is set (needs matching `SCHEDULE`) |
-| `dxrt_driver.fast_keepalive_us`, `fast_keepalive_cpu` | `0`, `-1` | Post-call message-RAM poll period/CPU (`0` disables) |
-| `dxrt_driver.fast_qos_us` | `-1` | CPU wake-latency constraint while fast window is mapped |
-| `dxrt_driver.fast_trace` | `0` | Write phase timestamps at byte 2,048 of results page (header in patch 0003) |
-| `dx_dma.fast_sg_max_blocks` | `32` | Max polled SG blocks (clamped to 1,024; `0` disables) |
-| `dx_dma.dx_reg_max_pinned_mb` | `1024` | System-wide pinned-memory cap in MiB (plus per-owner and `RLIMIT_MEMLOCK`; [upstream registry](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/blob/v2.7.0/modules/pci_deepx/dx_buf_registry.c#L70)) |
-| `dxrt_driver.fast_fault`, `dx_dma.fast_dma_fault` | `0` | One-shot fault hooks for test hardware ([testing.md](testing.md)) |
+| `dxrt_driver.fast_opt` | `0x15f` | Fast-path switches. Bits 0 and 1: fewer register reads; 2: poll coherent DMA; 3: overlap input copy and queue lock; 4: poll the reply of a single graph; 6: high priority; 7: bound submit; 8: defer the enqueue acknowledgment; 9: polled SG |
+| `dxrt_driver.fast_bound` | `1` | Bound operation when bit 7 is set (needs a matching `SCHEDULE`) |
+| `dxrt_driver.fast_keepalive_us`, `fast_keepalive_cpu` | `0`, `-1` | Poll period and CPU after a call (`0` disables) |
+| `dxrt_driver.fast_qos_us` | `-1` | CPU wake-up latency limit while the fast window is mapped |
+| `dxrt_driver.fast_trace` | `0` | Write timestamps into the results page |
+| `dx_dma.fast_sg_max_blocks` | `32` | Largest polled SG transfer in blocks (up to 1,024; `0` disables) |
+| `dx_dma.dx_reg_max_pinned_mb` | `1024` | Pinned memory of all clients in MiB; `RLIMIT_MEMLOCK` applies as well |
+| `dxrt_driver.fast_fault`, `dx_dma.fast_dma_fault` | `0` | Provoke one fault, for tests |
