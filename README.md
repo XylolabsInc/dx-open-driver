@@ -63,7 +63,7 @@ For a Thunderbolt or USB4 enclosure, see [thunderbolt-linux/README.md](thunderbo
 
 ## Quickstart for agents
 
-Start Claude Code, Codex or another coding agent in an empty folder and paste this:
+Start your coding agent in an empty folder and paste this:
 
 ```text
 Set up https://github.com/XylolabsInc/dx-open-driver for me.

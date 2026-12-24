@@ -3,7 +3,7 @@
 
 # Set up dx-open-driver with a coding agent
 
-Start Claude Code, Codex, Antigravity or another coding agent in an empty folder and paste this:
+Start your coding agent in an empty folder and paste this:
 
 ```text
 Set up https://github.com/XylolabsInc/dx-open-driver for me.
