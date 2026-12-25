@@ -88,7 +88,10 @@ If you ran the installer before enrolling the key, run it again afterwards.
 ## Device permissions
 
 The device nodes are created with mode `0660` and owner `root`, so other users
-need a udev rule. This one gives the `dxnpu` group access:
+need a udev rule. Give only users you trust access to `/dev/dxrt*`: a program
+that can open the device can harm the whole PC. `ls -l /dev/dxrt*` should show
+`crw-rw----`; if it shows `crw-rw-rw-`, remove the udev rule that opens it to
+everyone and use this one, which gives the `dxnpu` group access:
 
 ```sh
 sudo groupadd -f --system dxnpu
