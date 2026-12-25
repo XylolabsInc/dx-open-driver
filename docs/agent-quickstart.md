@@ -48,7 +48,8 @@ lspci -d 1ff4:                                # needs the device: one line per D
 ```
 
 On Ubuntu, `sudo apt install dkms git build-essential "linux-headers-$(uname -r)" kmod psmisc pciutils`
-installs the missing tools. Earlier releases ran with card firmware 2.7.6 and 2.8.1.
+installs the missing tools. We ran 3.3.0 with card
+firmware 2.8.1, and earlier releases also with 2.7.6.
 Read the firmware version after the install below.
 
 Clone the `v0.2.0` release. Nothing after this step needs the network:
