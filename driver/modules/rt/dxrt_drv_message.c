@@ -282,13 +282,19 @@ static int dxrt_copy_resp_to_user_acc(struct dxdev* dev, dxrt_message_t *msg, dx
 }
 
 #define ACK_POLLING_THRESHOLD  (1000)
-static int dxrt_wait_ack(struct dxdev *dev, int ms, bool interruptible)
+static int dxrt_wait_ack_binding(struct dxdev *dev, struct dw_edma *binding,
+                                 int ms, bool interruptible)
 {
     int fail_cnt = 0, ret = 0;
     int sleep_ms = max(ms, 1);
     u32 ack_val;
 
     while (true) {
+        if (unlikely(binding && dx_pcie_detached(binding))) {
+            ret = -ENODEV;
+            break;
+        }
+
         ack_val = dx_msg_read32(dev, ack);
 
         /* Link-down early bailout: if MMIO read returns all-ones,
@@ -329,6 +335,11 @@ static int dxrt_wait_ack(struct dxdev *dev, int ms, bool interruptible)
     }
 
     return ret;
+}
+
+static int dxrt_wait_ack(struct dxdev *dev, int ms, bool interruptible)
+{
+    return dxrt_wait_ack_binding(dev, NULL, ms, interruptible);
 }
 
 static int dxrt_polling_ack(struct dxdev *dev, int ms)
@@ -455,6 +466,10 @@ static int dxrt_msg_general(struct dxdev *dev, dxrt_message_t *msg, struct dxrt_
     } else {
         if (dev->msg) {
             mutex_lock(&dev->msg_lock);
+            if (unlikely(ctx && dx_pcie_detached(ctx->binding))) {
+                ret = -ENODEV;
+                goto unlock_msg;
+            }
             ret = dxrt_dev_state_errno(dev);
             if (ret)
                 goto unlock_msg;
@@ -473,10 +488,10 @@ static int dxrt_msg_general(struct dxdev *dev, dxrt_message_t *msg, struct dxrt_
             }
             dxrt_msg_to_dev(dev, msg);
             dx_pcie_notify_msg_to_device(num);
-            ret = dxrt_polling_ack(dev, 1);
-            {
+            ret = dxrt_wait_ack_binding(dev, ctx ? ctx->binding : NULL, 1, true);
+            if (ret == 0) {
                 u32 dev_msg_size = dx_msg_read32(dev, size);
-                if (dev_msg_size>0 && dev_msg_size<sizeof(dxrt_device_message_t) && ret==0) {
+                if (dev_msg_size>0 && dev_msg_size<sizeof(dxrt_device_message_t)) {
                     /* Snapshot the actual device reply under the mailbox lock.
                      * The execution window never trusts a user copy of IDENTIFY. */
                     if (ctx && msg->cmd == DXRT_CMD_IDENTIFY_DEVICE &&
@@ -651,8 +666,9 @@ static void disable_queue(struct dxdev* dev, req_queue_t queue)
     }
 }
 /* The final close can run without a userspace mm and with SIGKILL pending. */
-static int dxrt_schedule_notify(struct dxdev *dev, dxrt_message_t *msg,
-                                dx_shced_data data, bool interruptible)
+static int dxrt_schedule_notify_binding(struct dxdev *dev, struct dw_edma *binding,
+                                        dxrt_message_t *msg, dx_shced_data data,
+                                        bool interruptible)
 {
     void __iomem *base;
     int ret;
@@ -660,6 +676,10 @@ static int dxrt_schedule_notify(struct dxdev *dev, dxrt_message_t *msg,
     if (!dev->msg)
         return 0;
     mutex_lock(&dev->msg_lock);
+    if (unlikely(binding && dx_pcie_detached(binding))) {
+        mutex_unlock(&dev->msg_lock);
+        return -ENODEV;
+    }
     if (dxrt_fw_mbox_blocked(dev)) {
         mutex_unlock(&dev->msg_lock);
         return -EBUSY;
@@ -669,9 +689,15 @@ static int dxrt_schedule_notify(struct dxdev *dev, dxrt_message_t *msg,
     writel(data.bound, base);
     writel(data.queue, base + sizeof(u32));
     dx_pcie_notify_msg_to_device(dev->id);
-    ret = dxrt_wait_ack(dev, 1, interruptible);
+    ret = dxrt_wait_ack_binding(dev, binding, 1, interruptible);
     mutex_unlock(&dev->msg_lock);
     return ret;
+}
+
+static int __maybe_unused dxrt_schedule_notify(struct dxdev *dev, dxrt_message_t *msg,
+                                               dx_shced_data data, bool interruptible)
+{
+    return dxrt_schedule_notify_binding(dev, NULL, msg, data, interruptible);
 }
 
 /*
@@ -728,7 +754,7 @@ static int dxrt_schedule(struct dxdev* dev, dxrt_message_t *msg, struct dxrt_fil
     if (ret)
         return ret;
     atomic_inc(&dev->sched_gen);
-    return dxrt_schedule_notify(dev, msg, data, true);
+    return dxrt_schedule_notify_binding(dev, ctx ? ctx->binding : NULL, msg, data, true);
 }
 
 /*
@@ -1721,6 +1747,10 @@ static int dxrt_soc_custom(struct dxdev* dev, dxrt_message_t* msg, struct dxrt_f
     else
     {
         mutex_lock(&dev->msg_lock);
+        if (unlikely(ctx && dx_pcie_detached(ctx->binding))) {
+            mutex_unlock(&dev->msg_lock);
+            return -ENODEV;
+        }
         ret = dxrt_dev_state_errno(dev);
         if (ret) {
             mutex_unlock(&dev->msg_lock);
@@ -1750,7 +1780,8 @@ static int dxrt_soc_custom(struct dxdev* dev, dxrt_message_t* msg, struct dxrt_f
         }
         dxrt_msg_to_dev(dev, msg);
         dx_pcie_notify_msg_to_device(num);
-        ret = dxrt_polling_ack(dev, 1);
+        ret = dxrt_wait_ack_binding(dev, ctx ? ctx->binding : NULL, 1, true);
+        if (ret == 0)
         {
             u32 dev_msg_size = dx_msg_read32(dev, size);
             if (dev_msg_size>0 && dev_msg_size<sizeof(dxrt_device_message_t))
@@ -1858,21 +1889,25 @@ static int dxrt_update_firmware(struct dxdev* dev, dxrt_message_t* msg, struct d
             }
             if (ret == 0) {
                 mutex_lock(&dev->msg_lock);
-                dxrt_msg_to_dev(dev, msg);
-                dx_pcie_notify_msg_to_device(num);
-                ret = dxrt_polling_ack(dev, 250);
-                if (ret==0) {
-                    ret = (int)readl(DXRT_MSG_DATA_ADDR(dev));
-                }
+                if (unlikely(ctx && dx_pcie_detached(ctx->binding))) {
+                    ret = -ENODEV;
+                } else {
+                    dxrt_msg_to_dev(dev, msg);
+                    dx_pcie_notify_msg_to_device(num);
+                    ret = dxrt_wait_ack_binding(dev, ctx ? ctx->binding : NULL, 250, true);
+                    if (ret==0) {
+                        ret = (int)readl(DXRT_MSG_DATA_ADDR(dev));
+                    }
 #if IS_ACCELERATOR
-                if (ret == 0 && reset_expected) {
-                    if (dxrt_fw_image_is_legacy(
-                            (const void __user *)msg->data, msg->size))
-                        dxrt_kick_fw_update_recovery_nodlmsg(dev);
-                    else
-                        dxrt_kick_fw_update_recovery(dev);
-                }
+                    if (ret == 0 && reset_expected) {
+                        if (dxrt_fw_image_is_legacy(
+                                (const void __user *)msg->data, msg->size))
+                            dxrt_kick_fw_update_recovery_nodlmsg(dev);
+                        else
+                            dxrt_kick_fw_update_recovery(dev);
+                    }
 #endif
+                }
                 mutex_unlock(&dev->msg_lock);
                 if (ret == 0)
                     pr_info(MODULE_NAME "%d: %s: done%s.\n", num, __func__,
