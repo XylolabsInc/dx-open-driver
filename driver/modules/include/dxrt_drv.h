@@ -589,6 +589,9 @@ struct dxdev {
     spinlock_t error_lock;
 
     /* ---- Recovery state machine (see RECOVERY_OVERVIEW.md) ---- */
+    /* Serializes recovery transitions and their publication in task context,
+     * including the link callback under RCU. Acquire after msg_lock. */
+    spinlock_t recovery_lock;
     atomic_t dev_state;                 /* dxrt_dev_state_t */
     atomic_t recovery_count;            /* cumulative successful full_reinits */
     atomic_t recovery_fail_count;       /* cumulative failed recovery attempts */
@@ -644,6 +647,9 @@ int dxrt_fast_mmap(struct dxrt_file_ctx *ctx, struct vm_area_struct *vma);
 long dxrt_fast_ioctl(struct dxrt_file_ctx *ctx, unsigned int cmd, unsigned long arg);
 void dxrt_bind_pcie_resources(struct dxdev *dev, bool clear_queues);
 void dxrt_clear_all_pending(struct dxdev *dev);
+int dxrt_recovery_send_msg(struct dxdev *dev, struct dw_edma *binding,
+                           int epoch, dxrt_dev_state_t state,
+                           const dxrt_message_t *msg, const void *payload);
 
 extern bool dxrt_fault_inject_skip_addr_check;
 
@@ -772,6 +778,7 @@ extern dxrt_message_handler message_handler[];
 #define dx_pcie_enqueue_recovery_event(...) do {} while(0)
 #define dx_pcie_enqueue_abort_event(...) do {} while(0)
 #define dx_pcie_notify_msg_to_device(...) 0
+#define dx_pcie_try_notify_msg_to_device(...) 0
 #define dx_pcie_notify_req_to_device(...) 0
 #define dx_pcie_get_driver_info(...) 0
 #define dx_pcie_register_response_callback(...) do {} while(0)

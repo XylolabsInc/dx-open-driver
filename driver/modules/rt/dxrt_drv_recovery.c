@@ -270,8 +270,11 @@ static int fw_ping_probe(struct dxdev *dev, unsigned int timeout_ms,
     unsigned long deadline;
     dx_pcie_ping_req_t  req = {0};
     dx_pcie_pong_resp_t resp = {0};
+    const dxrt_message_t msg = {
+        .cmd = DXRT_CMD_PCIE, .sub_cmd = DX_PCIE_PING, .size = sizeof(req),
+    };
     u32 seq;
-    int ret = -ETIMEDOUT;
+    int ret;
 
     if (!dev || !dev->msg)
         return -ENODEV;
@@ -286,20 +289,14 @@ static int fw_ping_probe(struct dxdev *dev, unsigned int timeout_ms,
 
     mutex_lock(&dev->msg_lock);
 
-    if (atomic_read(&dev->recovery_epoch) != start_epoch ||
-        atomic_read(&dev->dev_state) != DXRT_STATE_TRANSPORT_OK) {
+    ret = dxrt_recovery_send_msg(dev, NULL, start_epoch, DXRT_STATE_TRANSPORT_OK,
+                                 &msg, &req);
+    if (ret) {
         mutex_unlock(&dev->msg_lock);
-        return -EAGAIN;
+        return ret;
     }
 
-    dx_memcpy_toio32(DXRT_MSG_DATA_ADDR(dev), &req, sizeof(req));
-    dx_write32(dev->msg, dxrt_device_message_t, cmd, DXRT_CMD_PCIE);
-    dx_write32(dev->msg, dxrt_device_message_t, sub_cmd, DX_PCIE_PING);
-    dx_write32(dev->msg, dxrt_device_message_t, size, sizeof(req));
-    dx_write32(dev->msg, dxrt_device_message_t, ack, 0);
-
-    dx_pcie_notify_msg_to_device(dev->id);
-
+    ret = -ETIMEDOUT;
     deadline = jiffies + msecs_to_jiffies(timeout_ms);
     while (time_before(jiffies, deadline)) {
         u32 ack = dx_read32(dev->msg, dxrt_device_message_t, ack);
@@ -357,10 +354,13 @@ static int fw_ping_probe(struct dxdev *dev, unsigned int timeout_ms,
  * too, so a FW without stable-check costs one round trip.  No ERR_FW_TIMEOUT
  * event on timeout: recovery is already done and the FW has passed PING.
  */
-static void fw_send_stable_check(struct dxdev *dev)
+static void fw_send_stable_check(struct dxdev *dev, int epoch)
 {
+    const dxrt_message_t msg = {
+        .cmd = DXRT_CMD_PCIE, .sub_cmd = DX_PCIE_STABLE_CHECK,
+    };
     unsigned long deadline;
-    int ret = -ETIMEDOUT;
+    int ret;
 
     if (!dev || !dev->msg)
         return;
@@ -373,17 +373,22 @@ static void fw_send_stable_check(struct dxdev *dev)
 
     mutex_lock(&dev->msg_lock);
 
-    dx_write32(dev->msg, dxrt_device_message_t, size, 0);
-    dx_write32(dev->msg, dxrt_device_message_t, cmd, DXRT_CMD_PCIE);
-    dx_write32(dev->msg, dxrt_device_message_t, sub_cmd, DX_PCIE_STABLE_CHECK);
-    dx_write32(dev->msg, dxrt_device_message_t, ack, 0);
+    ret = dxrt_recovery_send_msg(dev, NULL, epoch, DXRT_STATE_READY, &msg, NULL);
+    if (ret) {
+        mutex_unlock(&dev->msg_lock);
+        return;
+    }
 
-    dx_pcie_notify_msg_to_device(dev->id);
-
+    ret = -ETIMEDOUT;
     deadline = jiffies + msecs_to_jiffies(DXRT_STABLE_CHECK_ACK_TIMEOUT_MS);
     while (time_before(jiffies, deadline)) {
-        u32 ack = dx_read32(dev->msg, dxrt_device_message_t, ack);
+        u32 ack;
 
+        if (atomic_read(&dev->recovery_epoch) != epoch) {
+            mutex_unlock(&dev->msg_lock);
+            return;
+        }
+        ack = dx_read32(dev->msg, dxrt_device_message_t, ack);
         if (ack == (u32)~0u) { ret = -ENODEV; break; }
         if (ack == 1)        { ret = 0;       break; }
         usleep_range(1000, 1500);
@@ -410,8 +415,10 @@ void dxrt_link_event_notify(u32 dev_id, dx_pcie_link_event_t ev, void *data)
     if (!dev || dev->type == DX_STD)
         return;
 
+    spin_lock(&dev->recovery_lock);
     if (ev != DX_PCIE_LINK_EV_DOWN &&
         atomic_read(&dev->dev_state) == DXRT_STATE_PERM_FAIL) {
+        spin_unlock(&dev->recovery_lock);
         pr_warn_ratelimited(MODULE_NAME "%d: ignoring link event %d in PERM_FAIL\n",
             dev_id, ev);
         return;
@@ -459,6 +466,8 @@ void dxrt_link_event_notify(u32 dev_id, dx_pcie_link_event_t ev, void *data)
         pr_info(MODULE_NAME "%d: link-up — scheduling readiness probe\n",
             dev_id);
 
+        atomic_inc(&dev->recovery_epoch);
+
         /*
          * Refresh BAR-derived iomem pointers before scheduling the
          * readiness worker.  An AER fatal + remove/re-probe cycle (or any
@@ -482,6 +491,7 @@ void dxrt_link_event_notify(u32 dev_id, dx_pcie_link_event_t ev, void *data)
         pr_warn(MODULE_NAME "%d: unknown link event %d\n", dev_id, ev);
         break;
     }
+    spin_unlock(&dev->recovery_lock);
 }
 
 /*
@@ -521,7 +531,9 @@ static void dxrt_kick_fw_reboot_recovery(struct dxdev *dev, uint32_t reason,
 
     dev_id = dev->id;
 
+    spin_lock(&dev->recovery_lock);
     if (atomic_read(&dev->dev_state) == DXRT_STATE_PERM_FAIL) {
+        spin_unlock(&dev->recovery_lock);
         pr_warn_ratelimited(MODULE_NAME "%d: %s kick ignored in PERM_FAIL\n",
             dev_id, tag);
         return;
@@ -557,6 +569,7 @@ static void dxrt_kick_fw_reboot_recovery(struct dxdev *dev, uint32_t reason,
     atomic_set(&dev->dev_state, DXRT_STATE_TRANSPORT_OK);
     mod_delayed_work(system_freezable_power_efficient_wq,
                          &dev->recovery_ready_work, 0);
+    spin_unlock(&dev->recovery_lock);
 }
 
 void dxrt_kick_cpu_reset_recovery(struct dxdev *dev)
@@ -618,13 +631,15 @@ static void dxrt_late_ready_work_fn(struct work_struct *work)
 
     if (!dw || !dx_pcie_ready(dw))
         return;
+
+    spin_lock(&dev->recovery_lock);
     if (atomic_read(&dev->recovery_epoch) != dev->late_ready_epoch ||
         atomic_read(&dev->dev_state) != DXRT_STATE_FW_HANG)
-        return;
+        goto out_unlock;
     dl = dx_pcie_get_dl_area(dev->id);
     if (!dl) {
         pr_info(MODULE_NAME "%d: late FW boot watch stopped: device gone\n", dev->id);
-        return;
+        goto out_unlock;
     }
 
     ready = dx_dlmsg_mailbox_ready(dl);
@@ -639,19 +654,17 @@ static void dxrt_late_ready_work_fn(struct work_struct *work)
             queue_delayed_work(system_freezable_power_efficient_wq,
                 &dev->late_ready_work, msecs_to_jiffies(dev->late_need_drop ?
                     DXRT_LATE_READY_DROP_POLL_MS : DXRT_LATE_READY_POLL_MS));
-            return;
+            goto out_unlock;
         }
         pr_err(MODULE_NAME "%d: FW did not %s %ums after the readiness "
                "timeout; giving up\n",
                dev->id, dev->late_need_drop ? "reboot" : "turn mailbox-ready",
                dxrt_late_ready_window_ms);
         dx_dlmsg_log_state(dl, dev->id, "late_ready");
-        return;
+        goto out_unlock;
     }
 
-    if (atomic_cmpxchg(&dev->dev_state, DXRT_STATE_FW_HANG,
-                       DXRT_STATE_TRANSPORT_OK) != DXRT_STATE_FW_HANG)
-        return;
+    atomic_set(&dev->dev_state, DXRT_STATE_TRANSPORT_OK);
 
     pr_info(MODULE_NAME "%d: FW turned mailbox-ready after the readiness "
             "timeout (ready_flags=0x%x); re-probing\n",
@@ -661,6 +674,8 @@ static void dxrt_late_ready_work_fn(struct work_struct *work)
     WRITE_ONCE(dev->late_ready, true);
     mod_delayed_work(system_freezable_power_efficient_wq,
                      &dev->recovery_ready_work, 0);
+out_unlock:
+    spin_unlock(&dev->recovery_lock);
 }
 
 static void dxrt_watch_late_ready(struct dxdev *dev, int epoch, bool need_drop)
@@ -709,17 +724,23 @@ void dxrt_recovery_ready_work_fn(struct work_struct *work)
     bool late;
     bool watch_late = false;
     bool late_need_drop = false;
+    bool ping_failed = false;
     struct dw_edma *dw __free(dx_pcie_io) = dx_pcie_io_begin(dev->id, NULL);
 
     if (!dw || !dx_pcie_ready(dw))
         return;
-    if (atomic_read(&dev->dev_state) == DXRT_STATE_PERM_FAIL)
+
+    spin_lock(&dev->recovery_lock);
+    if (atomic_read(&dev->dev_state) != DXRT_STATE_TRANSPORT_OK) {
+        spin_unlock(&dev->recovery_lock);
         return;
+    }
     start_epoch = atomic_read(&dev->recovery_epoch);
 
     /* Set by the late watch, which already saw this epoch's reboot finish. */
     late = READ_ONCE(dev->late_ready) && dev->late_ready_epoch == start_epoch;
     WRITE_ONCE(dev->late_ready, false);
+    spin_unlock(&dev->recovery_lock);
 
     if (atomic_read(&dev->recovery_epoch) != start_epoch ||
         atomic_read(&dev->dev_state) != DXRT_STATE_TRANSPORT_OK)
@@ -796,9 +817,7 @@ void dxrt_recovery_ready_work_fn(struct work_struct *work)
             atomic_read(&dev->dev_state) != DXRT_STATE_TRANSPORT_OK)
             return;
         if (ret != 0) {
-            atomic_inc(&dev->recovery_fail_count);
-            pr_err(MODULE_NAME "%d: PING probe failed (%d)\n",
-                   dev->id, ret);
+            ping_failed = true;
             goto fw_hang;
         }
     }
@@ -807,10 +826,16 @@ void dxrt_recovery_ready_work_fn(struct work_struct *work)
         atomic_read(&dev->dev_state) != DXRT_STATE_TRANSPORT_OK)
         return;
 
+    dxrt_forget_fast_acks(dev);
+
+    spin_lock(&dev->recovery_lock);
+    if (atomic_read(&dev->recovery_epoch) != start_epoch ||
+        atomic_read(&dev->dev_state) != DXRT_STATE_TRANSPORT_OK)
+        goto out_unlock;
+
     atomic_inc(&dev->recovery_count);
     WRITE_ONCE(dev->last_recovery_jiffies, (u64)jiffies);
 
-    dxrt_forget_fast_acks(dev);
     atomic_set(&dev->recovering, 0);
     smp_mb();
     atomic_set(&dev->dev_state, DXRT_STATE_READY);
@@ -818,10 +843,15 @@ void dxrt_recovery_ready_work_fn(struct work_struct *work)
     for (ch = 0; ch <= MAX_PCIE_CH_NUM; ch++)
         wake_up_interruptible(&dev->response_wq[ch]);
     wake_up_interruptible(&dev->event_wq);
+    spin_unlock(&dev->recovery_lock);
 
     /* EP was rebooted or re-linked; re-arm its stability window. */
-    fw_send_stable_check(dev);
+    fw_send_stable_check(dev, start_epoch);
 
+    spin_lock(&dev->recovery_lock);
+    if (atomic_read(&dev->recovery_epoch) != start_epoch ||
+        atomic_read(&dev->dev_state) != DXRT_STATE_READY)
+        goto out_unlock;
     emit_recovery_event(dev, DX_RECOVERY_DONE,
         atomic_read(&dev->last_recovery_reason));
     pr_info(MODULE_NAME "%d: recovery DONE (count=%u, reason=%s, mem=0x%llx/0x%llx, dma_ch=%u)\n",
@@ -831,9 +861,18 @@ void dxrt_recovery_ready_work_fn(struct work_struct *work)
         dev->mem_addr,
         dev->mem_size,
         dev->num_dma_ch);
-    return;
+    goto out_unlock;
 
 fw_hang:
+    spin_lock(&dev->recovery_lock);
+    if (atomic_read(&dev->recovery_epoch) != start_epoch ||
+        atomic_read(&dev->dev_state) != DXRT_STATE_TRANSPORT_OK)
+        goto out_unlock;
+
+    if (ping_failed) {
+        atomic_inc(&dev->recovery_fail_count);
+        pr_err(MODULE_NAME "%d: PING probe failed (%d)\n", dev->id, ret);
+    }
     atomic_set(&dev->dev_state, DXRT_STATE_FW_HANG);
     atomic_set(&dev->recovering, 0);
     smp_mb();
@@ -844,10 +883,11 @@ fw_hang:
     emit_recovery_event(dev, DX_RECOVERY_FW_HANG,
         atomic_read(&dev->last_recovery_reason));
 
-    if (perm_fail_check(dev))
-        return;
-    if (watch_late)
+    if (!perm_fail_check(dev) && watch_late)
         dxrt_watch_late_ready(dev, start_epoch, late_need_drop);
+
+out_unlock:
+    spin_unlock(&dev->recovery_lock);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1011,6 +1051,7 @@ static const struct attribute_group dxrt_queue_group = {
 
 void dxrt_recovery_state_init(struct dxdev *dev)
 {
+    spin_lock_init(&dev->recovery_lock);
     atomic_set(&dev->dev_state, DXRT_STATE_READY);
     atomic_set(&dev->recovery_count, 0);
     atomic_set(&dev->recovery_fail_count, 0);

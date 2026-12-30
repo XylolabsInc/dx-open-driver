@@ -674,6 +674,36 @@ void dx_pcie_notify_msg_to_device(u32 dev_id)
 }
 EXPORT_SYMBOL_GPL(dx_pcie_notify_msg_to_device);
 
+/* Return -EAGAIN only while the enable register is zero. A skipped
+ * notification still leaves the caller's firmware wait in place.
+ */
+int dx_pcie_try_notify_msg_to_device(u32 dev_id)
+{
+	struct dw_edma *dw = dx_dev_list_get(dev_id);
+	struct dx_pcie_msg *dx_msg;
+	u32 enabled;
+
+	if (!dw)
+		return -ENODEV;
+	if (READ_ONCE(dw->shutting_down) ||
+	    pci_channel_offline(dw->pdev) || dw->dx_ver != 3)
+		return 0;
+
+	dx_msg = dw->dx_msg;
+	enabled = readl(dx_notify_addr(dx_msg, EP_IRQ_MSG_EN_OFFSET));
+	if (enabled == U32_MAX || pci_channel_offline(dw->pdev)) {
+		pr_warn_ratelimited("dx_pcie: notify interface not ready (dev=%u) — FW may be rebooting\n",
+				   dev_id);
+		return 0;
+	}
+	if (!enabled)
+		return -EAGAIN;
+
+	writel(1, dx_notify_addr(dx_msg, EP_IRQ_MSG_OFFSET));
+	return 0;
+}
+EXPORT_SYMBOL_GPL(dx_pcie_try_notify_msg_to_device);
+
 /*
  * Tell the EP that the host driver finished probing so it can time its
  * LTSSM stability window from here.  Fire-and-forget: the EP falls back to

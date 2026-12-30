@@ -149,6 +149,7 @@ void dx_pcie_enqueue_abort_event(u32 dev_id, uint32_t err_code,
 void dx_pcie_clear_event_response(u32 dev_id);
 void dx_pcie_get_driver_info(struct deepx_pcie_info *info, int dev_id);
 void dx_pcie_notify_msg_to_device(u32 dev_id);
+int dx_pcie_try_notify_msg_to_device(u32 dev_id);
 void dx_pcie_send_stable_check(u32 dev_id);
 int dx_pcie_notify_req_to_device(u32 dev_id, u32 queue, u8 lock);
 

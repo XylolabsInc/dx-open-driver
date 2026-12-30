@@ -468,11 +468,13 @@ static void fast_timeout(struct dxrt_file_ctx *ctx)
 {
 	struct dxdev *d = ctx->dx;
 
+	spin_lock(&d->recovery_lock);
 	if (fast_alive(ctx) && atomic_cmpxchg(&d->dev_state, DXRT_STATE_READY,
 					     DXRT_STATE_FW_HANG) == DXRT_STATE_READY) {
 		atomic_set(&d->last_recovery_reason, DX_RECOVERY_REASON_FW_TIMEOUT);
 		dx_pcie_enqueue_event_response(d->id, ERR_FW_TIMEOUT);
 	}
+	spin_unlock(&d->recovery_lock);
 }
 
 /* Poll an MMIO word for a value (or its absence) with the 3.0.0 budget of

@@ -82,7 +82,11 @@ static void probe_publish(struct dw_edma *dw)
     yield from functions(pcie / "dw-edma-thread.c", "dw_edma_wait_done")
     yield from functions(pcie / "dx_sgdma.c", "dx_sgdma_ready_for_channel_alloc")
     yield from functions(pcie / "dx_message.c", "dx_pcie_set_message_ram_offs",
-                         "dx_pcie_get_request_queue", "dx_notify_addr", "dx_fast_notify")
+                         "dx_pcie_get_request_queue", "dx_notify_addr", "dx_fast_notify",
+                         "dx_pcie_clear_event_response")
+    yield section(message, "#define EP_IRQ_MSG_OFFSET", "static uint32_t dx_pcie_is_notify_enable")
+    yield from functions(pcie / "dx_message.c", "dx_pcie_is_notify_enable",
+                         "dx_pcie_notify_msg_to_device", "dx_pcie_try_notify_msg_to_device")
     yield from functions(rt / "dxrt_drv_cdev.c", "dxrt_dev_open")
 
     rt_message = rt / "dxrt_drv_message.c"
@@ -97,8 +101,17 @@ static void probe_publish(struct dw_edma *dw)
     mmap = next(functions(fast, "dxrt_fast_mmap"))
     yield section(mmap, "#line", "\t/* mmap holds") + "\t(void)s;\n\t(void)cpu;\n\treturn 0;\n}\n"
 
-    yield from functions(recovery, "dxrt_watch_late_ready", "dxrt_recovery_state_deinit",
-                         "dxrt_link_event_notify")
+    yield from functions(rt_message, "dxrt_msg_to_dev", "dxrt_recovery_send_msg")
+    yield section(recovery.read_text(), "static atomic_t dxrt_ping_seq_gen",
+                  "static int fw_ping_probe")
+    yield section(recovery.read_text(), "#define DXRT_LATE_READY_POLL_MS", "/*")
+    yield from functions(recovery, "reason_str", "perm_fail_check",
+                         "dxrt_wait_fw_reboot_mailbox_cycle",
+                         "dxrt_wait_fw_reboot_legacy_settle", "fw_ping_probe",
+                         "fw_send_stable_check", "dxrt_late_ready_work_fn",
+                         "dxrt_watch_late_ready", "dxrt_recovery_state_deinit",
+                         "dxrt_link_event_notify", "dxrt_forget_fast_acks",
+                         "dxrt_recovery_ready_work_fn")
     yield section(rt_message.read_text(), "#define DXRT_FW_CMD_ACK_WINDOW_MS",
                   "static int dxrt_wait_fw_reboot_complete")
     yield from functions(rt_message, "dxrt_wait_fw_reboot_complete", "dxrt_recovery_device")

@@ -347,12 +347,55 @@ static int dxrt_polling_ack(struct dxdev *dev, int ms)
     return dxrt_wait_ack(dev, ms, true);
 }
 
-static void dxrt_msg_to_dev(struct dxdev *dev, dxrt_message_t *msg)
+static void dxrt_msg_to_dev(struct dxdev *dev, const dxrt_message_t *msg)
 {
     dx_msg_write32(dev, cmd, msg->cmd);
     dx_msg_write32(dev, sub_cmd, msg->sub_cmd);
     dx_msg_write32(dev, size, msg->size);
     dx_msg_write32(dev, ack, 0);
+}
+
+/* The caller holds msg_lock. Serialize each submission attempt with recovery. */
+int dxrt_recovery_send_msg(struct dxdev *dev, struct dw_edma *binding,
+                           int epoch, dxrt_dev_state_t state,
+                           const dxrt_message_t *msg, const void *payload)
+{
+    u64 deadline = ktime_get_ns() + 10 * NSEC_PER_MSEC;
+    bool wrote = false;
+
+    for (;;) {
+        int ret;
+
+        spin_lock(&dev->recovery_lock);
+        if (atomic_read(&dev->recovery_epoch) != epoch ||
+            (dxrt_dev_state_t)atomic_read(&dev->dev_state) != state) {
+            spin_unlock(&dev->recovery_lock);
+            return -EAGAIN;
+        }
+        if (!dev->msg || dx_pcie_detached(binding)) {
+            spin_unlock(&dev->recovery_lock);
+            return -ENODEV;
+        }
+        if (!wrote) {
+            if (payload)
+                dx_memcpy_toio32(DXRT_MSG_DATA_ADDR(dev), payload, msg->size);
+            dxrt_msg_to_dev(dev, msg);
+            wrote = true;
+        }
+        ret = dx_pcie_try_notify_msg_to_device(dev->id);
+        spin_unlock(&dev->recovery_lock);
+
+        if (ret != -EAGAIN)
+            return ret;
+        if (ktime_get_ns() >= deadline)
+            break;
+        usleep_range(100, 200);
+    }
+
+    pr_warn_ratelimited("dx_pcie: notify interface not ready (dev=%u) — FW may be rebooting\n",
+                        dev->id);
+    /* FW can still complete the command without an observed doorbell. */
+    return 0;
 }
 
 /*
@@ -2346,17 +2389,24 @@ static int dxrt_wait_fw_reboot_complete(struct dxdev *dev,
     /* Send recovery cmd as a one-shot notify (no ack wait).
      * The ack will never come because FW will restart immediately. */
     if (dev->msg) {
+        void *payload = NULL;
+
         mutex_lock(&dev->msg_lock);
         if (msg->size > 0 && msg->size < sizeof(dxrt_device_message_t)) {
-            if (dxrt_copy_from_user_io(num, DXRT_MSG_DATA_ADDR(dev),
-                    (void __user *)msg->data, msg->size)) {
+            payload = kmalloc(msg->size, GFP_KERNEL);
+            if (!payload || copy_from_user(payload, (void __user *)msg->data, msg->size)) {
                 pr_warn(MODULE_NAME "%d: %s: payload copy failed (ignored, FW reboots regardless)\n",
                     num, __func__);
+                kfree(payload);
+                payload = NULL;
             }
         }
-        dxrt_msg_to_dev(dev, msg);
-        dx_pcie_notify_msg_to_device(num);
+        ret = dxrt_recovery_send_msg(dev, ctx->binding, epoch,
+                                     DXRT_STATE_RECOVERING, msg, payload);
+        kfree(payload);
         mutex_unlock(&dev->msg_lock);
+        if (ret)
+            return ret;
     }
 
     pr_info(MODULE_NAME "%d: %s: FW reboot cmd sent, watching MAILBOX_READY edge (ack_window=%ums, total=%ums)\n",
@@ -2422,11 +2472,18 @@ post_wait:
         /* The device memory window and DMA channel count are invariant
          * across recovery.  Keep the cached values from the initial
          * IDENTIFY and only re-check FW mailbox liveness before returning. */
+        spin_lock(&dev->recovery_lock);
+        if (atomic_read(&dev->recovery_epoch) != epoch ||
+            atomic_read(&dev->dev_state) != DXRT_STATE_RECOVERING) {
+            spin_unlock(&dev->recovery_lock);
+            return -EAGAIN;
+        }
         atomic_set(&dev->dev_state, DXRT_STATE_TRANSPORT_OK);
         dx_pcie_set_init_completed(num);
         cancel_delayed_work(&dev->recovery_ready_work);
         mod_delayed_work(system_freezable_power_efficient_wq,
                          &dev->recovery_ready_work, 0);
+        spin_unlock(&dev->recovery_lock);
 
         /* Block until recovery_ready_work completes.  recovery_ready_work owns the
          * final dev_state transition (READY / FW_HANG / PERM_FAIL) and
@@ -2459,6 +2516,17 @@ post_wait:
             }
         }
     } else {
+        /* Keep the cached memory window and let dev_state gate ioctls
+         * until recovery succeeds. */
+        spin_lock(&dev->recovery_lock);
+        if (atomic_read(&dev->recovery_epoch) != epoch ||
+            atomic_read(&dev->dev_state) != DXRT_STATE_RECOVERING) {
+            spin_unlock(&dev->recovery_lock);
+            return -EAGAIN;
+        }
+        dx_pcie_set_init_completed(num);
+        spin_unlock(&dev->recovery_lock);
+
         if (!saw_drop) {
             /* Phase A failure: MAILBOX_READY never dropped within the ack
              * window -> FW did not act on the recovery cmd.  Most likely
@@ -2475,10 +2543,6 @@ post_wait:
                 dxrt_fw_reboot_ready_timeout_ms);
         }
         dx_dlmsg_log_state(dev->dl, num, __func__);
-        /* FW state is uncertain, but the memory window metadata is an
-         * invariant device property.  Keep the cache and rely on dev_state
-         * gating to block normal ioctls until recovery succeeds. */
-        dx_pcie_set_init_completed(num);
         ret = -ETIMEDOUT;
     }
 
@@ -2540,9 +2604,11 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
 
         mutex_lock(&dev->recovery_mutex);
 
+        spin_lock(&dev->recovery_lock);
         state = atomic_read(&dev->dev_state);
         if (state == DXRT_STATE_RECOVERING ||
             state == DXRT_STATE_TRANSPORT_OK) {
+            spin_unlock(&dev->recovery_lock);
             mutex_unlock(&dev->recovery_mutex);
             return -EAGAIN;
         }
@@ -2555,6 +2621,7 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
          *    and enables waiter threads to detect recovery wakeup */
         atomic_set(&dev->recovering, 1);
         epoch = atomic_inc_return(&dev->recovery_epoch);
+        spin_unlock(&dev->recovery_lock);
 
         /* 2. Clear scheduler queue list */
         clear_queue_list(dev);
@@ -2563,9 +2630,17 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
          *    Returns: 0 = success, 1 = PCIe SBR performed (FW was reset),
          *             <0 = error */
         ret = dx_pcie_reset_dma_channels(num);
+        spin_lock(&dev->recovery_lock);
         if (dx_pcie_detached(ctx->binding)) {
+            spin_unlock(&dev->recovery_lock);
             mutex_unlock(&dev->recovery_mutex);
             return -ENODEV;
+        }
+        if (atomic_read(&dev->recovery_epoch) != epoch ||
+            atomic_read(&dev->dev_state) != DXRT_STATE_RECOVERING) {
+            spin_unlock(&dev->recovery_lock);
+            mutex_unlock(&dev->recovery_mutex);
+            return -EAGAIN;
         }
         if (ret < 0)
             pr_warn(MODULE_NAME "%d: %s: DMA channel reset error (%d)\n",
@@ -2574,6 +2649,7 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
         if (ret == -EAGAIN) {
             /* recovering=1 and dev_state=RECOVERING are already set above;
              * leave them so the link-event bridge can drive the rest. */
+            spin_unlock(&dev->recovery_lock);
             mutex_unlock(&dev->recovery_mutex);
             return ret;
         }
@@ -2586,35 +2662,56 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
 
         /* 5. Reset response_pending counters */
         dxrt_clear_all_pending(dev);
+        spin_unlock(&dev->recovery_lock);
 
         /* 6. Disable and re-enable HW request queues (under mutex to
          *    prevent collision with concurrent request submission) */
         if (dev->request_queue) {
             mutex_lock(&dev->request_queue_mutex);
-            dxrt_disable_queue(dev->request_queue);
-            dxrt_enable_queue(dev->request_queue);
-            /* An ACK owed by a fast session ended with that queue. */
-            dev->fast_ack_due[DX_NORMAL_QUEUE0] = false;
+            spin_lock(&dev->recovery_lock);
+            if (atomic_read(&dev->recovery_epoch) == epoch &&
+                atomic_read(&dev->dev_state) == DXRT_STATE_RECOVERING) {
+                dxrt_disable_queue(dev->request_queue);
+                dxrt_enable_queue(dev->request_queue);
+                /* An ACK owed by a fast session ended with that queue. */
+                dev->fast_ack_due[DX_NORMAL_QUEUE0] = false;
+            }
+            spin_unlock(&dev->recovery_lock);
             mutex_unlock(&dev->request_queue_mutex);
         }
         if (dev->request_queue1) {
             mutex_lock(&dev->request_queue1_mutex);
-            dxrt_disable_queue(dev->request_queue1);
-            dxrt_enable_queue(dev->request_queue1);
-            dev->fast_ack_due[DX_NORMAL_QUEUE1] = false;
+            spin_lock(&dev->recovery_lock);
+            if (atomic_read(&dev->recovery_epoch) == epoch &&
+                atomic_read(&dev->dev_state) == DXRT_STATE_RECOVERING) {
+                dxrt_disable_queue(dev->request_queue1);
+                dxrt_enable_queue(dev->request_queue1);
+                dev->fast_ack_due[DX_NORMAL_QUEUE1] = false;
+            }
+            spin_unlock(&dev->recovery_lock);
             mutex_unlock(&dev->request_queue1_mutex);
         }
         if (dev->request_queue2) {
             mutex_lock(&dev->request_queue2_mutex);
-            dxrt_disable_queue(dev->request_queue2);
-            dxrt_enable_queue(dev->request_queue2);
-            dev->fast_ack_due[DX_NORMAL_QUEUE2] = false;
+            spin_lock(&dev->recovery_lock);
+            if (atomic_read(&dev->recovery_epoch) == epoch &&
+                atomic_read(&dev->dev_state) == DXRT_STATE_RECOVERING) {
+                dxrt_disable_queue(dev->request_queue2);
+                dxrt_enable_queue(dev->request_queue2);
+                dev->fast_ack_due[DX_NORMAL_QUEUE2] = false;
+            }
+            spin_unlock(&dev->recovery_lock);
             mutex_unlock(&dev->request_queue2_mutex);
         }
         if (dev->request_high_queue) {
             mutex_lock(&dev->request_high_queue_mutex);
-            dxrt_disable_queue(dev->request_high_queue);
-            dxrt_enable_queue(dev->request_high_queue);
+            spin_lock(&dev->recovery_lock);
+            if (atomic_read(&dev->recovery_epoch) == epoch &&
+                atomic_read(&dev->dev_state) == DXRT_STATE_RECOVERING) {
+                dxrt_disable_queue(dev->request_high_queue);
+                dxrt_enable_queue(dev->request_high_queue);
+            }
+            spin_unlock(&dev->recovery_lock);
             mutex_unlock(&dev->request_high_queue_mutex);
         }
 
@@ -2640,17 +2737,6 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
         if (ret == 1) {
             pr_info(MODULE_NAME "%d: %s: PCIe SBR was performed, skipping FW notify\n",
                 num, __func__);
-
-            /* SBR reset the entire endpoint including FW.  The device
-             * memory window and DMA channel count are invariant, so keep
-             * the initial IDENTIFY metadata cached in the RT driver. */
-
-            /* Trigger dxrt_device_init() on the next ioctl call
-             * so that dev->msg, dev->dl, dev->request_queue etc.
-             * are refreshed to match the rebooted FW layout. */
-            dx_pcie_set_init_completed(num);
-
-            ret = 0;
         } else if (ret == 0) {
             ret = dxrt_wait_fw_reboot_complete(dev, msg, ctx, epoch);
             if (ret == -EAGAIN) {
@@ -2661,21 +2747,24 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
         }
         /* else ret < 0: DMA reset failed, skip FW notify */
 
-        /* 9. Clear recovering flag — normal operation resumes.
-         *
-         * If step 8 went through dxrt_wait_fw_reboot_complete() and
-         * recovery_ready_work ran, the work itself already set the terminal
-         * dev_state (READY / FW_HANG / PERM_FAIL) and cleared
-         * recovering=0.  Do NOT overwrite a terminal state here:
-         * overriding FW_HANG/PERM_FAIL with READY would mask a real
-         * failure and let userspace continue against a broken FW.
-         * Only finalize state when we're still in a transition state
-         * (RECOVERING / TRANSPORT_OK), e.g. when DMA reset failed early
-         * or DLMSG wait timed out before recovery_ready_work was scheduled. */
-        atomic_set(&dev->recovering, 0);
+        /* 9. Finalize only while this ioctl still owns RECOVERING.
+         * The readiness worker handles terminal states. The late-ready
+         * watch may already have queued a retry in TRANSPORT_OK. */
+        spin_lock(&dev->recovery_lock);
         state = atomic_read(&dev->dev_state);
-        if (state == DXRT_STATE_RECOVERING ||
-            state == DXRT_STATE_TRANSPORT_OK) {
+        if (atomic_read(&dev->recovery_epoch) != epoch ||
+            (ret == 1 && state != DXRT_STATE_RECOVERING)) {
+            spin_unlock(&dev->recovery_lock);
+            mutex_unlock(&dev->recovery_mutex);
+            return ret == 1 ? -EAGAIN : ret;
+        }
+        if (state == DXRT_STATE_RECOVERING) {
+            if (ret == 1) {
+                /* Refresh the FW layout on the next ioctl. */
+                dx_pcie_set_init_completed(num);
+                ret = 0;
+            }
+            atomic_set(&dev->recovering, 0);
             atomic_set(&dev->dev_state,
                 ret == 0 ? DXRT_STATE_READY : DXRT_STATE_WAITING_USER);
         }
@@ -2687,6 +2776,7 @@ static int dxrt_recovery_device(struct dxdev* dev, dxrt_message_t* msg, struct d
         for (i = 0; i <= MAX_PCIE_CH_NUM; i++)
             wake_up_interruptible(&dev->response_wq[i]);
         wake_up_interruptible(&dev->event_wq);
+        spin_unlock(&dev->recovery_lock);
 
         pr_info(MODULE_NAME "%d: %s: recovery %s (ret=%d)\n",
             num, __func__, ret ? "failed" : "done", ret);

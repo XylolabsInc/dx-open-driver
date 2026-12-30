@@ -45,10 +45,26 @@ typedef int wait_queue_head_t;
 #define DX_LINK_VALIDATION_TIMEOUT_MS 300
 #define DX_RECOVERY_REASON_FW_TIMEOUT 1
 #define DX_RECOVERY_REASON_LINK_FLAP 2
+#define DX_RECOVERY_REASON_NONE 0
+#define DX_RECOVERY_REASON_CPU_RESET 3
+#define DX_RECOVERY_REASON_FW_UPDATE 4
+#define DX_RECOVERY_REASON_FW_UPDATE_NODLMSG 5
 #define DX_RECOVERY_STARTED 1
+#define DX_RECOVERY_DONE 2
+#define DX_RECOVERY_FW_HANG 3
+#define DX_RECOVERY_PERM_FAIL 4
+#define DXRT_FW_REBOOT_ACK_WINDOW_MS 2000
+#define DXRT_STABLE_CHECK_ACK_TIMEOUT_MS 1000
+#define DXRT_CMD_PCIE 29
+#define DXRT_CMD_RECOVERY 25
+#define DX_PCIE_PING 4
+#define DX_PCIE_STABLE_CHECK 7
+#define DX_PCIE_PING_MAGIC 0x50494e47u
+#define DX_PCIE_PONG_MAGIC 0x504f4e47u
 #define MAX_PCIE_CH_NUM 3
 #define MAX_DEV_NUM 8
 #define NSEC_PER_USEC 1000
+#define NSEC_PER_MSEC 1000000
 #define MODULE_NAME "dxrt"
 #define DX_EVENT_QUEUE_SIZE 2
 #define DXRT_MOD_VERSION_NUMBER 1
@@ -81,7 +97,7 @@ enum { ERR_NONE, NTFY_NONE };
 #define EXPORT_SYMBOL_GPL(name)
 #define module_param_named(name, value, type, mode)
 #define MODULE_PARM_DESC(name, description)
-#define atomic_read(p) (*(p))
+#define atomic_read(p) mock_atomic_read(p)
 #define atomic_set(p, value) (*(p) = (value))
 #define atomic_inc(p) (++*(p))
 #define atomic_inc_return(p) atomic_inc(p)
@@ -96,14 +112,15 @@ enum { ERR_NONE, NTFY_NONE };
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define pr_info(...) ((void)0)
 #define pr_info_ratelimited(...) ((void)0)
-#define pr_warn(...) ((void)0)
+#define pr_warn(fmt, ...) mock_warn(fmt)
 #define pr_err(...) ((void)0)
 #define pr_debug(...) ((void)0)
-#define pr_warn_ratelimited(...) ((void)0)
+#define pr_warn_ratelimited(fmt, ...) mock_warn_ratelimited(fmt)
 #define dbg_irq(...) ((void)0)
 #define pci_info(pdev, ...) ((void)(pdev))
 #define pci_err(pdev, ...) ((void)(pdev))
 #define kfree(ptr) mock_free(ptr)
+#define kmalloc(size, flags) malloc(size)
 #define kzalloc(size, flags) calloc(1, size)
 
 struct device {
@@ -129,10 +146,13 @@ struct pci_dev {
 struct kref { int count; };
 struct completion { bool done; };
 struct mutex { bool locked; };
+struct work_struct { int unused; };
 struct delayed_work {
+    struct work_struct work;
     bool pending, disabled;
     void (*finish_running)(struct delayed_work *);
 };
+#define to_delayed_work(ptr) container_of(ptr, struct delayed_work, work)
 struct dma_chan { struct dw_edma_chan *channel; };
 struct virt_dma_chan { int lock; };
 struct dw_edma_chan {
@@ -204,10 +224,15 @@ struct dw_edma_pcie_data {
 };
 
 typedef struct { u32 enable; struct mutex *host_lock; } dxrt_queue_t;
-typedef struct { void *data; size_t size; } dxrt_message_t;
+typedef struct { int cmd, sub_cmd; void *data; u32 size; } dxrt_message_t;
 typedef struct { u32 req_id; } dxrt_request_acc_t;
 typedef struct { u32 ready_flags; } dx_download_msg;
-typedef struct { u32 payload; } dxrt_device_message_t;
+typedef struct { u32 cmd, sub_cmd, ack, size; u8 data[64]; } dxrt_device_message_t;
+typedef struct { u32 magic, seq, flags, resv; } dx_pcie_ping_req_t;
+typedef struct { u32 magic, seq, ready_flags, resv, fw_ver, uptime_ms, resv0, resv1; }
+    dx_pcie_pong_resp_t;
+typedef int atomic_t;
+#define ATOMIC_INIT(n) (n)
 struct vm_area_struct;
 struct inode { int minor; int *i_cdev; };
 struct file { struct inode *f_inode; void *private_data; };
@@ -221,6 +246,13 @@ struct dxdev {
     struct { int req_id; } response;
     struct { int irq_event; } *npu;
     int id, type, dev_state, recovering, last_recovery_reason, recovery_epoch;
+    int recovery_count, recovery_fail_count;
+    bool recovery_lock, late_ready;
+    unsigned long perm_fail_window_start;
+    u32 perm_fail_count_in_window;
+    u64 last_recovery_jiffies;
+    u64 mem_addr, mem_size;
+    unsigned int num_dma_ch;
     int response_pending[MAX_PCIE_CH_NUM + 1], late_ready_epoch;
     struct delayed_work recovery_ready_work, late_ready_work;
     bool late_need_drop;
@@ -241,8 +273,44 @@ static int identity_frees, down_events, up_events, engine_stops, dma_removes;
 static int registry_purges, health_delay;
 static unsigned long jiffies;
 static void (*after_sleep)(void);
+static const int *interrupt_read;
+static struct mutex *interrupt_read_mutex;
+static bool interrupt_read_while_locked;
+static struct mutex *interrupt_mutex;
+static unsigned int skip_mutex_interrupt;
+static void (*interrupt_recovery)(void);
+static bool deferred_interrupt;
+static struct dxdev *recovering_dev;
 static unsigned int writes, mapped_bars;
 static int failed_bar = -1;
+
+static int mock_atomic_read(const int *value)
+{
+    int result = *value;
+
+    if (value == interrupt_read &&
+        (!interrupt_read_mutex ||
+         interrupt_read_mutex->locked == interrupt_read_while_locked)) {
+        interrupt_read = NULL;
+        interrupt_read_mutex = NULL;
+        if (recovering_dev->recovery_lock)
+            deferred_interrupt = true;
+        else
+            interrupt_recovery();
+    }
+    return result;
+}
+
+#define spin_lock(lock) do { assert(!*(lock)); *(lock) = true; } while (0)
+static void spin_unlock(bool *lock)
+{
+    assert(*lock);
+    *lock = false;
+    if (deferred_interrupt && lock == &recovering_dev->recovery_lock) {
+        deferred_interrupt = false;
+        interrupt_recovery();
+    }
+}
 
 static void mock_free(void *ptr)
 {
@@ -269,7 +337,19 @@ static void dx_dev_list_remove(struct dw_edma *dw) { assert(binding == dw); bind
 static void init_completion(struct completion *c) { c->done = false; }
 static void complete(struct completion *c) { c->done = true; }
 static void wait_for_completion(struct completion *c);
-static void mutex_lock(struct mutex *lock) { assert(!lock->locked); lock->locked = true; }
+static void mutex_lock(struct mutex *lock)
+{
+    assert(!lock->locked);
+    if (lock == interrupt_mutex) {
+        if (skip_mutex_interrupt) {
+            skip_mutex_interrupt--;
+        } else {
+            interrupt_mutex = NULL;
+            interrupt_recovery();
+        }
+    }
+    lock->locked = true;
+}
 static void mutex_unlock(struct mutex *lock) { assert(lock->locked); lock->locked = false; }
 static bool atomic_add_unless(int *value, int delta, int unless)
 {
@@ -436,11 +516,18 @@ static void mod_delayed_work(void *wq, struct delayed_work *work, unsigned long 
 #define time_after_eq(a, b) ((a) >= (b))
 static void msleep(unsigned int ms)
 {
+    assert(!recovering_dev || !recovering_dev->recovery_lock);
     jiffies += ms;
     if (after_sleep)
         after_sleep();
 }
-static u64 ktime_get_ns(void) { return jiffies++; }
+#define usleep_range(min, max) msleep(1)
+static u64 ktime_get_ns(void)
+{
+    static u64 ticks;
+
+    return jiffies * (u64)NSEC_PER_MSEC + ticks++;
+}
 #define fatal_signal_pending(task) false
 #define need_resched() false
 #define cpu_relax() ((void)0)
@@ -478,12 +565,58 @@ static void dx_fast_quiesced(struct dw_edma *dw, long seq)
 static struct dw_edma_chan *dchan2dw_edma_chan(struct dma_chan *chan) { return chan->channel; }
 static unsigned int timeout = 500;
 
-static void writel(u32 value, void *addr) { *(u32 *)addr = value; writes++; }
+static unsigned int locked_notify_delays, notify_warnings, notify_reads, payload_warnings;
+static u32 *mailbox_doorbell, *notify_enable;
+static void ring_mailbox(void);
+
+static u32 readl(const void *addr)
+{
+    if (addr == notify_enable)
+        notify_reads++;
+    return *(const u32 *)addr;
+}
+
+static void writel(u32 value, void *addr)
+{
+    *(u32 *)addr = value;
+    writes++;
+    if (addr == mailbox_doorbell)
+        ring_mailbox();
+}
+
+static void udelay(unsigned int us)
+{
+    if (recovering_dev && recovering_dev->recovery_lock)
+        locked_notify_delays++;
+}
+
+static void mock_warn_ratelimited(const char *fmt)
+{
+    if (strstr(fmt, "notify interface not ready"))
+        notify_warnings++;
+}
+
+static void mock_warn(const char *fmt)
+{
+    if (strstr(fmt, "payload copy failed"))
+        payload_warnings++;
+}
 
 static unsigned int v1_enqueues, v2_enqueues, queue_acks, lock_doorbells, request_doorbells;
 static unsigned int mailbox_reads;
 static unsigned int dxrt_fw_reboot_ready_timeout_ms = 30000;
 static unsigned int dxrt_late_ready_window_ms = 120000;
+static unsigned int dxrt_dlmsg_ready_timeout_ms = 10;
+static unsigned int dxrt_ping_timeout_ms = 10;
+static unsigned int dxrt_perm_fail_window_ms = 1000;
+static unsigned int dxrt_perm_fail_max_retries = 3;
+static unsigned int recovery_events[DX_RECOVERY_PERM_FAIL + 1];
+static unsigned int ping_commands, stable_checks, recovery_commands, stale_mailbox_writes;
+static unsigned int init_completed_calls;
+static int reset_dma_result;
+static bool fail_ping, hold_stable_ack;
+static void (*after_reset_dma)(void), (*after_user_copy)(void);
+static void (*flush_readiness)(struct delayed_work *);
 
 static u32 cmpxchg(u32 *value, u32 expected, u32 desired)
 {
@@ -549,21 +682,105 @@ static bool dx_dlmsg_mailbox_ready(dx_download_msg *dl)
     return dl->ready_flags & DX_DLMSG_READY_MAILBOX_READY;
 }
 
-#define DXRT_MSG_DATA_ADDR(dev) ((dev)->msg)
-static int dxrt_copy_from_user_io(int id, void *dst, void *src, size_t size) { return 0; }
-static void dxrt_msg_to_dev(struct dxdev *dev, dxrt_message_t *msg) { assert(dev->msg_lock.locked); }
-static void dx_pcie_notify_msg_to_device(int id) {}
-static void dx_pcie_set_init_completed(int id) {}
+static bool dx_dlmsg_wait_mailbox_ready(dx_download_msg *dl, unsigned int timeout_ms)
+{
+    return dx_dlmsg_mailbox_ready(dl);
+}
+
+static dx_download_msg *dx_pcie_get_dl_area(u32 id)
+{
+    return recovering_dev->dl;
+}
+
+static void observe_mailbox_write(void)
+{
+    assert(recovering_dev->msg_lock.locked);
+    if (binding->link_state == DX_LINK_DOWN)
+        stale_mailbox_writes++;
+}
+
+#define DXRT_MSG_DATA_ADDR(dev) ((dev)->msg->data)
+#define dx_read32(ptr, type, member) ((ptr)->member)
+#define dx_write32(ptr, type, member, value) \
+    (observe_mailbox_write(), (ptr)->member = (value))
+#define dx_msg_write32(dev, member, value) \
+    dx_write32((dev)->msg, dxrt_device_message_t, member, value)
+#define dx_memcpy_fromio32 memcpy
+
+static void dx_memcpy_toio32(void *dst, const void *src, size_t size)
+{
+    observe_mailbox_write();
+    memcpy(dst, src, size);
+}
+
+static size_t copy_from_user(void *dst, const void *src, size_t size)
+{
+    assert(!recovering_dev->recovery_lock);
+    if (!src)
+        return size;
+    memcpy(dst, src, size);
+    if (after_user_copy)
+        after_user_copy();
+    return 0;
+}
+
+static void ring_mailbox(void)
+{
+    dxrt_device_message_t *mailbox = recovering_dev->msg;
+
+    observe_mailbox_write();
+    if (mailbox->cmd == DXRT_CMD_RECOVERY) {
+        recovery_commands++;
+    } else if (mailbox->sub_cmd == DX_PCIE_STABLE_CHECK) {
+        assert(mailbox->cmd == DXRT_CMD_PCIE);
+        stable_checks++;
+        mailbox->ack = !hold_stable_ack;
+    } else {
+        dx_pcie_ping_req_t req;
+
+        assert(mailbox->cmd == DXRT_CMD_PCIE && mailbox->sub_cmd == DX_PCIE_PING);
+        assert(mailbox->size == sizeof(req));
+        memcpy(&req, mailbox->data, sizeof(req));
+        assert(req.magic == DX_PCIE_PING_MAGIC);
+        ping_commands++;
+        if (fail_ping) {
+            mailbox->ack = U32_MAX;
+            interrupt_read = &recovering_dev->dev_state;
+            interrupt_read_mutex = &recovering_dev->msg_lock;
+            interrupt_read_while_locked = false;
+        } else {
+            dx_pcie_pong_resp_t resp = { .magic = DX_PCIE_PONG_MAGIC, .seq = req.seq };
+
+            memcpy(mailbox->data, &resp, sizeof(resp));
+            mailbox->size = sizeof(resp);
+            mailbox->ack = 1;
+        }
+    }
+}
+static void dx_pcie_set_init_completed(int id) { init_completed_calls++; }
 static void dx_pcie_clear_response_queue(int id) {}
-static void dx_pcie_clear_event_response(int id) {}
 static void dxrt_clear_all_pending(struct dxdev *dev) {}
 static void clear_queue_list(struct dxdev *dev) {}
-static void emit_recovery_event(struct dxdev *dev, int event, u32 reason) {}
-static int dx_pcie_reset_dma_channels(int id) { return 0; }
+static void emit_recovery_event(struct dxdev *dev, int event, u32 reason)
+{
+    recovery_events[event]++;
+    if (binding && binding->dx_msg)
+        binding->dx_msg->event_queue.count++;
+}
+static int dx_pcie_reset_dma_channels(int id)
+{
+    if (after_reset_dma)
+        after_reset_dma();
+    return reset_dma_result;
+}
 static void dxrt_enable_queue(dxrt_queue_t *queue) { queue->enable = 1; }
 static void dxrt_disable_queue(dxrt_queue_t *queue) { queue->enable = 0; }
 static void dx_dlmsg_log_state(dx_download_msg *dl, int id, const char *tag) {}
-static void flush_delayed_work(struct delayed_work *work) { assert(!"unexpected readiness flush"); }
+static void flush_delayed_work(struct delayed_work *work)
+{
+    assert(flush_readiness);
+    flush_readiness(work);
+}
 
 #include "driver-under-test.h"
 
@@ -815,7 +1032,56 @@ static void test_readiness_teardown(void)
     assert(dev.recovery_ready_work.disabled && !dev.recovery_ready_work.finish_running);
 }
 
-static struct dxdev *recovering_dev;
+struct recovery_fixture {
+    struct pci_dev pdev;
+    struct dw_edma dw;
+    struct dx_pcie_msg pcie_msg;
+    u32 notify[EP_IRQ_MSG_EN_OFFSET / sizeof(u32) + 1];
+    dx_download_msg fw;
+    dxrt_device_message_t mailbox;
+    struct dxdev dev;
+    struct dxrt_file_ctx ctx;
+};
+
+static void setup_recovery(struct recovery_fixture *fixture, dxrt_dev_state_t state)
+{
+    *fixture = (struct recovery_fixture) {
+        .pdev = endpoint(),
+        .dw = {
+            .pdev = &fixture->pdev, .dev_state = DX_DEV_LIVE, .link_state = DX_LINK_UP,
+            .dx_ver = 3, .dx_msg = &fixture->pcie_msg,
+        },
+        .pcie_msg = { .notify = fixture->notify },
+        .fw = { .ready_flags = DX_DLMSG_READY_MAILBOX_READY },
+        .dev = { .type = DX_ACC, .dl = &fixture->fw, .msg = &fixture->mailbox,
+                 .dev_state = state },
+        .ctx = { .dx = &fixture->dev, .binding = &fixture->dw },
+    };
+    binding = &fixture->dw;
+    dx_dev_publish(binding);
+    assert(dx_pcie_io_begin(0, binding) == binding);
+    recovering_dev = &fixture->dev;
+    mailbox_doorbell = dx_notify_addr(&fixture->pcie_msg, EP_IRQ_MSG_OFFSET);
+    notify_enable = dx_notify_addr(&fixture->pcie_msg, EP_IRQ_MSG_EN_OFFSET);
+    *notify_enable = 1;
+    ping_commands = stable_checks = recovery_commands = stale_mailbox_writes = 0;
+    init_completed_calls = 0;
+    reset_dma_result = 0;
+    locked_notify_delays = notify_reads = notify_warnings = payload_warnings = 0;
+    memset(recovery_events, 0, sizeof(recovery_events));
+}
+
+static void finish_recovery(void)
+{
+    assert(!recovering_dev->recovery_lock && !recovering_dev->recovery_mutex.locked &&
+           !recovering_dev->msg_lock.locked);
+    assert(!interrupt_read && !interrupt_mutex && !deferred_interrupt && !after_sleep);
+    dx_pcie_io_end(binding);
+    interrupt_recovery = NULL;
+    recovering_dev = NULL;
+    binding = NULL;
+    mailbox_doorbell = notify_enable = NULL;
+}
 
 static void detach_during_recovery(void)
 {
@@ -823,48 +1089,477 @@ static void detach_during_recovery(void)
     assert(binding->io_users == 1 && !binding->io_drained.done);
 }
 
-static void link_event_during_recovery(void)
+static void link_up_during_manual_recovery(void)
 {
-    dxrt_link_event_notify(0, DX_PCIE_LINK_EV_DOWN, recovering_dev);
     dxrt_link_event_notify(0, DX_PCIE_LINK_EV_UP, recovering_dev);
 }
 
 static void test_recovery_wait(bool phase_b, bool detach)
 {
-    struct pci_dev pdev = endpoint();
-    struct dw_edma dw = { .pdev = &pdev, .dev_state = DX_DEV_LIVE, .link_state = DX_LINK_UP };
-    dx_download_msg fw = { .ready_flags = phase_b ? 0 : DX_DLMSG_READY_MAILBOX_READY };
-    dxrt_device_message_t mailbox = {};
-    struct dxdev dev = { .type = DX_ACC, .dl = &fw, .msg = &mailbox, .dev_state = DXRT_STATE_READY };
-    struct dxrt_file_ctx ctx = { .dx = &dev, .binding = &dw };
-    dxrt_message_t cmd = {};
+    struct recovery_fixture fixture;
+    struct dxdev *dev = &fixture.dev;
+    dxrt_message_t cmd = { .cmd = DXRT_CMD_RECOVERY };
     unsigned long started = jiffies;
 
-    binding = &dw;
-    dx_dev_publish(binding);
-    assert(dx_pcie_io_begin(0, ctx.binding) == &dw);
+    setup_recovery(&fixture, detach ? DXRT_STATE_READY : DXRT_STATE_PERM_FAIL);
+    if (phase_b)
+        fixture.fw.ready_flags = 0;
     mailbox_reads = 0;
-    recovering_dev = &dev;
-    after_sleep = detach ? detach_during_recovery : link_event_during_recovery;
-    assert(dxrt_recovery_device(&dev, &cmd, &ctx) == -EAGAIN);
+    after_sleep = detach ? detach_during_recovery : link_up_during_manual_recovery;
+    assert(dxrt_recovery_device(dev, &cmd, &fixture.ctx) == -EAGAIN);
     after_sleep = NULL;
-    recovering_dev = NULL;
     assert(jiffies - started == 20 && mailbox_reads == (phase_b ? 2U : 1U));
-    assert(!dev.recovery_mutex.locked && dev.recovering);
+    assert(recovery_commands == 1 && dev->recovering);
     if (detach) {
-        assert(dev.dev_state == DXRT_STATE_RECOVERING && dev.recovery_epoch == 1);
-        assert(dw.io_users == 1);
+        assert(dev->dev_state == DXRT_STATE_RECOVERING && dev->recovery_epoch == 1);
+        assert(fixture.dw.io_users == 1);
     } else {
-        assert(dev.dev_state == DXRT_STATE_TRANSPORT_OK && dev.recovery_epoch == 2);
-        assert(dev.recovery_ready_work.pending);
+        assert(dev->dev_state == DXRT_STATE_TRANSPORT_OK && dev->recovery_epoch == 2);
+        assert(dev->recovery_ready_work.pending);
     }
-    dx_pcie_io_end(binding);
-    assert(dw.io_drained.done == detach);
-    binding = NULL;
+    finish_recovery();
+    assert(fixture.dw.io_drained.done == detach);
+}
+
+static void link_down_during_readiness(void)
+{
+    binding->link_state = DX_LINK_DOWN;
+    dxrt_link_event_notify(0, DX_PCIE_LINK_EV_DOWN, recovering_dev);
+    after_sleep = NULL;
+}
+
+enum readiness_interleave { NO_LINK_DOWN, BEFORE_READY, BEFORE_FW_HANG,
+                            BEFORE_STABLE_CHECK, DURING_STABLE_ACK };
+
+static bool test_readiness_publication(enum readiness_interleave when)
+{
+    struct recovery_fixture fixture;
+    struct dxdev *dev = &fixture.dev;
+    bool ok;
+
+    setup_recovery(&fixture, DXRT_STATE_TRANSPORT_OK);
+    dev->recovering = 1;
+    dev->recovery_epoch = 1;
+    dev->last_recovery_reason = DX_RECOVERY_REASON_LINK_FLAP;
+    interrupt_recovery = when == NO_LINK_DOWN ? NULL : link_down_during_readiness;
+
+    /* In main, the worker has passed its last check when it takes the
+     * first fast-ACK queue mutex or reads the state after the failed PING. */
+    if (when == BEFORE_READY)
+        interrupt_mutex = &dev->request_queue_mutex;
+    if (when == BEFORE_STABLE_CHECK) {
+        interrupt_mutex = &dev->msg_lock;
+        skip_mutex_interrupt = 1; /* PING acquires msg_lock first. */
+    }
+    fail_ping = when == BEFORE_FW_HANG;
+    hold_stable_ack = when == DURING_STABLE_ACK;
+    if (hold_stable_ack)
+        after_sleep = link_down_during_readiness;
+
+    dxrt_recovery_ready_work_fn(&dev->recovery_ready_work.work);
+
+    assert(ping_commands == 1);
+    if (when == NO_LINK_DOWN) {
+        ok = dev->recovery_epoch == 1 && dev->dev_state == DXRT_STATE_READY &&
+             !dev->recovering && dev->recovery_count == 1 &&
+             recovery_events[DX_RECOVERY_DONE] == 1 && stable_checks == 1;
+    } else {
+        bool ready_before_down = when == BEFORE_STABLE_CHECK || when == DURING_STABLE_ACK;
+
+        ok = dev->recovery_epoch == 2 && dev->dev_state == DXRT_STATE_RECOVERING &&
+             dev->recovering && dev->recovery_count == ready_before_down &&
+             !dev->recovery_fail_count && !dev->late_ready_work.pending &&
+             dev->response_wq[0] == 1 + ready_before_down &&
+             recovery_events[DX_RECOVERY_STARTED] == 1 &&
+             recovery_events[DX_RECOVERY_DONE] == 0 &&
+             recovery_events[DX_RECOVERY_FW_HANG] == 0 &&
+             recovery_events[DX_RECOVERY_PERM_FAIL] == 0 &&
+             stable_checks == (when == DURING_STABLE_ACK) &&
+             fixture.mailbox.sub_cmd ==
+                 (when == DURING_STABLE_ACK ? DX_PCIE_STABLE_CHECK : DX_PCIE_PING);
+    }
+    if (!ok)
+        fprintf(stderr, "FAIL readiness interleave %d: epoch=%d state=%d recovering=%d "
+                "wakeups=%d STARTED=%u DONE=%u FW_HANG=%u STABLE_CHECK=%u\n",
+                when, dev->recovery_epoch, dev->dev_state, dev->recovering,
+                dev->response_wq[0], recovery_events[DX_RECOVERY_STARTED],
+                recovery_events[DX_RECOVERY_DONE], recovery_events[DX_RECOVERY_FW_HANG],
+                stable_checks);
+    fail_ping = hold_stable_ack = false;
+    finish_recovery();
+    return ok;
+}
+
+static void test_ping_submission(void)
+{
+    struct recovery_fixture fixture;
+    struct dxdev *dev = &fixture.dev;
+
+    setup_recovery(&fixture, DXRT_STATE_TRANSPORT_OK);
+    /* Link-down arrives after the final state read. A competing callback
+     * can run there only if the submission does not hold recovery_lock. */
+    interrupt_read = &dev->dev_state;
+    interrupt_read_mutex = &dev->msg_lock;
+    interrupt_read_while_locked = true;
+    interrupt_recovery = link_down_during_readiness;
+
+    assert(fw_ping_probe(dev, dxrt_ping_timeout_ms, dev->recovery_epoch) == -EAGAIN);
+    assert(stale_mailbox_writes == 0 && ping_commands == 1);
+    assert(dev->dev_state == DXRT_STATE_RECOVERING && dev->recovery_epoch == 1);
+    finish_recovery();
+}
+
+static void enable_notify_after_sleep(void)
+{
+    assert(recovering_dev->msg_lock.locked && !recovering_dev->recovery_lock);
+    *notify_enable = 1;
+    after_sleep = NULL;
+}
+
+static void test_notify_retry(void)
+{
+    struct recovery_fixture fixture;
+
+    setup_recovery(&fixture, DXRT_STATE_READY);
+    *notify_enable = 0;
+    after_sleep = enable_notify_after_sleep;
+    fw_send_stable_check(&fixture.dev, fixture.dev.recovery_epoch);
+    assert(locked_notify_delays == 0 && notify_reads == 2 && stable_checks == 1);
+    assert(notify_warnings == 0);
+    finish_recovery();
+
+    setup_recovery(&fixture, DXRT_STATE_READY);
+    *notify_enable = 0;
+    after_sleep = link_down_during_readiness;
+    fw_send_stable_check(&fixture.dev, fixture.dev.recovery_epoch);
+    assert(notify_reads == 1 && stable_checks == 0 && stale_mailbox_writes == 0);
+    assert(fixture.dev.dev_state == DXRT_STATE_RECOVERING);
+    finish_recovery();
+}
+
+static void pong_before_doorbell(void)
+{
+    dxrt_device_message_t *mailbox = recovering_dev->msg;
+    dx_pcie_ping_req_t req;
+    dx_pcie_pong_resp_t pong = { .magic = DX_PCIE_PONG_MAGIC };
+
+    assert(mailbox->cmd == DXRT_CMD_PCIE && mailbox->sub_cmd == DX_PCIE_PING);
+    assert(mailbox->ack == 0 && mailbox->size == sizeof(req));
+    memcpy(&req, mailbox->data, sizeof(req));
+    assert(req.magic == DX_PCIE_PING_MAGIC);
+    pong.seq = req.seq;
+
+    memcpy(mailbox->data, &pong, sizeof(pong));
+    mailbox->size = sizeof(pong);
+    mailbox->ack = 1;
+    after_sleep = NULL;
+}
+
+static void test_reply_during_notify_retry(void)
+{
+    struct recovery_fixture fixture;
+    struct dxdev *dev = &fixture.dev;
+
+    setup_recovery(&fixture, DXRT_STATE_TRANSPORT_OK);
+    *notify_enable = 0;
+    after_sleep = pong_before_doorbell;
+    assert(fw_ping_probe(dev, dxrt_ping_timeout_ms, dev->recovery_epoch) == 0);
+    assert(notify_reads > 1 && notify_warnings == 1 && ping_commands == 0);
+    assert(fixture.mailbox.ack == 1 && fixture.mailbox.size == sizeof(dx_pcie_pong_resp_t));
+    finish_recovery();
+}
+
+static void test_wait_after_notify_timeout(void)
+{
+    struct recovery_fixture fixture;
+    struct dxdev *dev = &fixture.dev;
+    dxrt_message_t cmd = { .cmd = DXRT_CMD_RECOVERY };
+    unsigned long started;
+
+    setup_recovery(&fixture, DXRT_STATE_TRANSPORT_OK);
+    *notify_enable = 0;
+    started = jiffies;
+    assert(fw_ping_probe(dev, dxrt_ping_timeout_ms, dev->recovery_epoch) == -ETIMEDOUT);
+    assert(jiffies - started == 10 + dxrt_ping_timeout_ms);
+    assert(notify_reads > 1 && notify_warnings == 1 && ping_commands == 0);
+    finish_recovery();
+
+    setup_recovery(&fixture, DXRT_STATE_READY);
+    *notify_enable = 0;
+    started = jiffies;
+    fw_send_stable_check(dev, dev->recovery_epoch);
+    assert(jiffies - started == 10 + DXRT_STABLE_CHECK_ACK_TIMEOUT_MS);
+    assert(notify_reads > 1 && notify_warnings == 1 && stable_checks == 0);
+    finish_recovery();
+
+    setup_recovery(&fixture, DXRT_STATE_RECOVERING);
+    *notify_enable = 0;
+    started = jiffies;
+    mailbox_reads = 0;
+    assert(dxrt_wait_fw_reboot_complete(dev, &cmd, &fixture.ctx,
+                                       dev->recovery_epoch) == -ETIMEDOUT);
+    assert(jiffies - started == 10 + DXRT_FW_CMD_ACK_WINDOW_MS && mailbox_reads > 1);
+    assert(notify_reads > 1 && notify_warnings == 1 && recovery_commands == 0);
+    finish_recovery();
+}
+
+static void test_notify_without_retry(void)
+{
+    static const struct {
+        u32 id, version, enabled;
+        bool shutting_down, offline;
+        unsigned int reads, warnings, wait_ms;
+    } cases[] = {
+        { 0, 4, 0, false, false, 0, 0, DXRT_STABLE_CHECK_ACK_TIMEOUT_MS },
+        { 0, 3, 0, true,  false, 0, 0, DXRT_STABLE_CHECK_ACK_TIMEOUT_MS },
+        { 0, 3, 0, false, true,  0, 0, DXRT_STABLE_CHECK_ACK_TIMEOUT_MS },
+        { 1, 3, 0, false, false, 0, 0, 0 },
+        { 0, 3, U32_MAX, false, false, 1, 1, DXRT_STABLE_CHECK_ACK_TIMEOUT_MS },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        struct recovery_fixture fixture;
+        unsigned long started = jiffies;
+
+        setup_recovery(&fixture, DXRT_STATE_READY);
+        fixture.dev.id = cases[i].id;
+        fixture.dw.dx_ver = cases[i].version;
+        fixture.dw.shutting_down = cases[i].shutting_down;
+        fixture.pdev.offline = cases[i].offline;
+        *notify_enable = cases[i].enabled;
+        fw_send_stable_check(&fixture.dev, fixture.dev.recovery_epoch);
+        assert(jiffies - started == cases[i].wait_ms);
+        assert(notify_reads == cases[i].reads && notify_warnings == cases[i].warnings);
+        assert(stable_checks == 0);
+        finish_recovery();
+    }
+}
+
+static void fw_mailbox_ready(void)
+{
+    recovering_dev->dl->ready_flags = DX_DLMSG_READY_MAILBOX_READY;
+    after_sleep = NULL;
+}
+
+static void fw_mailbox_down(void)
+{
+    recovering_dev->dl->ready_flags = 0;
+    after_sleep = fw_mailbox_ready;
+}
+
+static void run_late_ready(void)
+{
+    fw_mailbox_ready();
+    recovering_dev->late_ready_work.pending = false;
+    dxrt_late_ready_work_fn(&recovering_dev->late_ready_work.work);
+}
+
+static void flush_timed_out_readiness(struct delayed_work *work)
+{
+    recovering_dev->dl->ready_flags = 0;
+    work->pending = false;
+    dxrt_recovery_ready_work_fn(&work->work);
+    assert(recovering_dev->dev_state == DXRT_STATE_FW_HANG);
+    assert(recovering_dev->late_ready_work.pending);
+    /* Run the late watch as the ioctl snapshots FW_HANG after the flush. */
+    interrupt_read = &recovering_dev->dev_state;
+    interrupt_recovery = run_late_ready;
+}
+
+static void test_manual_late_ready(void)
+{
+    struct recovery_fixture fixture;
+    struct dxdev *dev = &fixture.dev;
+    dxrt_message_t cmd = { .cmd = DXRT_CMD_RECOVERY };
+
+    setup_recovery(&fixture, DXRT_STATE_READY);
+    after_sleep = fw_mailbox_down;
+    flush_readiness = flush_timed_out_readiness;
+    assert(dxrt_recovery_device(dev, &cmd, &fixture.ctx) == -EIO);
+    flush_readiness = NULL;
+
+    assert(dev->dev_state == DXRT_STATE_TRANSPORT_OK && dev->recovery_epoch == 1);
+    assert(dev->late_ready && dev->recovery_ready_work.pending);
+    dev->recovery_ready_work.pending = false;
+    dxrt_recovery_ready_work_fn(&dev->recovery_ready_work.work);
+    assert(dev->dev_state == DXRT_STATE_READY && recovery_events[DX_RECOVERY_DONE] == 1);
+    finish_recovery();
+}
+
+static void test_superseded_manual_recovery(bool during_copy)
+{
+    struct recovery_fixture fixture;
+    u32 payload = 1;
+    dxrt_message_t cmd = { .cmd = DXRT_CMD_RECOVERY, .data = &payload, .size = sizeof(payload) };
+
+    setup_recovery(&fixture, DXRT_STATE_READY);
+    if (during_copy)
+        after_user_copy = link_down_during_readiness;
+    else
+        after_reset_dma = link_down_during_readiness;
+    assert(dxrt_recovery_device(&fixture.dev, &cmd, &fixture.ctx) == -EAGAIN);
+    after_user_copy = after_reset_dma = NULL;
+
+    assert(fixture.dev.recovery_epoch == 2 && fixture.dev.dev_state == DXRT_STATE_RECOVERING);
+    assert(fixture.pcie_msg.event_queue.count == 1 && recovery_events[DX_RECOVERY_STARTED] == 1);
+    assert(fixture.mailbox.cmd == 0 && recovery_commands == 0 && stale_mailbox_writes == 0);
+    assert(memcmp(fixture.mailbox.data, (u8[sizeof(payload)]){0}, sizeof(payload)) == 0);
+    finish_recovery();
+}
+
+static void test_manual_link_up_after_dma_reset(void)
+{
+    struct recovery_fixture fixture;
+    dxrt_message_t cmd = { .cmd = DXRT_CMD_RECOVERY };
+
+    setup_recovery(&fixture, DXRT_STATE_PERM_FAIL);
+    fixture.pcie_msg.event_queue.count = 1;
+    after_reset_dma = link_up_during_manual_recovery;
+    assert(dxrt_recovery_device(&fixture.dev, &cmd, &fixture.ctx) == -EAGAIN);
+    after_reset_dma = NULL;
+
+    assert(fixture.dev.recovery_epoch == 2 && fixture.dev.dev_state == DXRT_STATE_TRANSPORT_OK);
+    assert(fixture.dev.recovery_ready_work.pending && fixture.pcie_msg.event_queue.count == 1);
+    assert(recovery_commands == 0);
+    finish_recovery();
+}
+
+static void test_manual_queue_reset(bool link_up, unsigned int interrupted_queue)
+{
+    struct recovery_fixture fixture;
+    struct dxdev *dev = &fixture.dev;
+    dxrt_message_t cmd = { .cmd = DXRT_CMD_RECOVERY };
+    dxrt_queue_t queues[4] = {};
+    struct mutex *locks[] = { &dev->request_queue_mutex, &dev->request_queue1_mutex,
+                              &dev->request_queue2_mutex, &dev->request_high_queue_mutex };
+
+    setup_recovery(&fixture, DXRT_STATE_READY);
+    dev->request_queue = &queues[0];
+    dev->request_queue1 = &queues[1];
+    dev->request_queue2 = &queues[2];
+    dev->request_high_queue = &queues[3];
+    memset(dev->fast_ack_due, true, sizeof(dev->fast_ack_due));
+    interrupt_mutex = locks[interrupted_queue];
+    interrupt_recovery = link_up ? link_up_during_manual_recovery : link_down_during_readiness;
+
+    assert(dxrt_recovery_device(dev, &cmd, &fixture.ctx) == -EAGAIN);
+    assert(dev->recovery_epoch == 2);
+    assert(dev->dev_state == (link_up ? DXRT_STATE_TRANSPORT_OK : DXRT_STATE_RECOVERING));
+    for (unsigned int i = 0; i < sizeof(queues) / sizeof(queues[0]); i++) {
+        assert(queues[i].enable == (i < interrupted_queue));
+        assert(!locks[i]->locked);
+    }
+    for (unsigned int i = 0; i < sizeof(dev->fast_ack_due) / sizeof(dev->fast_ack_due[0]); i++)
+        assert(dev->fast_ack_due[i] == (i >= interrupted_queue));
+    assert(recovery_commands == 0);
+    finish_recovery();
+}
+
+static void test_manual_payload(void)
+{
+    struct recovery_fixture fixture;
+    struct dxdev *dev = &fixture.dev;
+    u8 payload[] = { 1, 2, 3, 4, 5, 6, 7 };
+    dxrt_message_t cmd = { .cmd = DXRT_CMD_RECOVERY, .data = payload, .size = sizeof(payload) };
+
+    setup_recovery(&fixture, DXRT_STATE_RECOVERING);
+    assert(dxrt_wait_fw_reboot_complete(dev, &cmd, &fixture.ctx, dev->recovery_epoch) == -ETIMEDOUT);
+    assert(memcmp(fixture.mailbox.data, payload, sizeof(payload)) == 0);
+    assert(fixture.mailbox.data[sizeof(payload)] == 0 && fixture.mailbox.size == sizeof(payload));
+    assert(recovery_commands == 1 && payload_warnings == 0);
+    finish_recovery();
+
+    setup_recovery(&fixture, DXRT_STATE_RECOVERING);
+    cmd.data = NULL;
+    assert(dxrt_wait_fw_reboot_complete(dev, &cmd, &fixture.ctx, dev->recovery_epoch) == -ETIMEDOUT);
+    assert(memcmp(fixture.mailbox.data, (u8[sizeof(payload)]){0}, sizeof(payload)) == 0);
+    assert(fixture.mailbox.size == sizeof(payload) && recovery_commands == 1 && payload_warnings == 1);
+    finish_recovery();
+
+    setup_recovery(&fixture, DXRT_STATE_RECOVERING);
+    cmd.data = payload;
+    after_user_copy = detach_during_recovery;
+    assert(dxrt_wait_fw_reboot_complete(dev, &cmd, &fixture.ctx, dev->recovery_epoch) == -ENODEV);
+    after_user_copy = NULL;
+    assert(memcmp(fixture.mailbox.data, (u8[sizeof(payload)]){0}, sizeof(payload)) == 0);
+    assert(fixture.mailbox.cmd == 0 && recovery_commands == 0);
+    finish_recovery();
+}
+
+static void test_link_up_during_readiness(void)
+{
+    struct recovery_fixture fixture;
+    struct dxdev *dev = &fixture.dev;
+
+    setup_recovery(&fixture, DXRT_STATE_TRANSPORT_OK);
+    dev->recovering = 1;
+    /* Publish a new TRANSPORT_OK after the first probe's PONG. */
+    interrupt_mutex = &dev->request_queue_mutex;
+    interrupt_recovery = link_up_during_manual_recovery;
+    dxrt_recovery_ready_work_fn(&dev->recovery_ready_work.work);
+    assert(dev->dev_state == DXRT_STATE_TRANSPORT_OK && dev->recovering);
+    assert(dev->recovery_epoch == 1 && dev->recovery_ready_work.pending);
+    assert(ping_commands == 1 && stable_checks == 0 && recovery_events[DX_RECOVERY_DONE] == 0);
+
+    dev->recovery_ready_work.pending = false;
+    dxrt_recovery_ready_work_fn(&dev->recovery_ready_work.work);
+    assert(dev->dev_state == DXRT_STATE_READY && !dev->recovering);
+    assert(ping_commands == 2 && stable_checks == 1 && recovery_events[DX_RECOVERY_DONE] == 1);
+    finish_recovery();
+}
+
+static void test_manual_endpoint_reset(bool superseded)
+{
+    struct recovery_fixture fixture;
+    struct dxdev *dev = &fixture.dev;
+    dxrt_message_t cmd = { .cmd = DXRT_CMD_RECOVERY };
+    dxrt_queue_t queue = {};
+
+    setup_recovery(&fixture, DXRT_STATE_READY);
+    reset_dma_result = 1;
+    dev->request_queue = &queue;
+    if (superseded) {
+        interrupt_mutex = &dev->request_queue_mutex;
+        interrupt_recovery = link_down_during_readiness;
+    }
+
+    assert(dxrt_recovery_device(dev, &cmd, &fixture.ctx) == (superseded ? -EAGAIN : 0));
+    assert(dev->dev_state == (superseded ? DXRT_STATE_RECOVERING : DXRT_STATE_READY));
+    assert(dev->recovering == superseded && init_completed_calls == (superseded ? 0U : 1U));
+    assert(recovery_commands == 0);
+    finish_recovery();
+}
+
+static void link_up_at_reboot_deadline(void)
+{
+    after_sleep = NULL;
+    jiffies += dxrt_fw_reboot_ready_timeout_ms;
+    /* Deliver link-up after the last poll takes its epoch snapshot. */
+    interrupt_read = &recovering_dev->recovery_epoch;
+    interrupt_recovery = link_up_during_manual_recovery;
+}
+
+static void test_superseded_reboot_timeout(bool phase_b)
+{
+    struct recovery_fixture fixture;
+    struct dxdev *dev = &fixture.dev;
+    dxrt_message_t cmd = { .cmd = DXRT_CMD_RECOVERY };
+
+    setup_recovery(&fixture, DXRT_STATE_PERM_FAIL);
+    if (phase_b)
+        fixture.fw.ready_flags = 0;
+    after_sleep = link_up_at_reboot_deadline;
+    assert(dxrt_recovery_device(dev, &cmd, &fixture.ctx) == -EAGAIN);
+    assert(dev->recovery_epoch == 2 && dev->dev_state == DXRT_STATE_TRANSPORT_OK);
+    assert(dev->recovery_ready_work.pending && recovery_commands == 1);
+    assert(init_completed_calls == 1); /* Only the link-up callback. */
+    finish_recovery();
 }
 
 int main(void)
 {
+    bool publication_ok = true;
+
     remove_device(true);
     puts("PASS 1 surprise removal wakes DMA and RT without BAR access");
     remove_device(false);
@@ -890,5 +1585,41 @@ int main(void)
     test_recovery_wait(false, false);
     test_recovery_wait(true, false);
     puts("PASS 11 recovery exits both waits on detach or epoch change and preserves newer state");
+    for (int when = NO_LINK_DOWN; when <= DURING_STABLE_ACK; when++)
+        publication_ok &= test_readiness_publication(when);
+    if (!publication_ok)
+        return 1;
+    puts("PASS 12 superseded readiness work cannot publish state, DONE, FW_HANG or STABLE_CHECK");
+    test_ping_submission();
+    puts("PASS 13 PING validates its epoch through mailbox submission");
+    test_notify_retry();
+    puts("PASS 14 STABLE_CHECK retries the doorbell with recovery_lock released");
+    test_manual_late_ready();
+    puts("PASS 15 manual recovery preserves the same-epoch late-ready retry");
+    test_superseded_manual_recovery(false);
+    test_superseded_manual_recovery(true);
+    puts("PASS 16 superseded manual recovery preserves STARTED and skips the recovery command");
+    test_wait_after_notify_timeout();
+    puts("PASS 17 PING, STABLE_CHECK and RECOVERY keep waiting after a doorbell timeout");
+    test_notify_without_retry();
+    puts("PASS 18 only a zero enable register on a live supported device is retried");
+    test_reply_during_notify_retry();
+    puts("PASS 19 doorbell retries preserve a firmware reply written without a doorbell");
+    test_manual_link_up_after_dma_reset();
+    for (unsigned int i = 0; i < 4; i++) {
+        test_manual_queue_reset(false, i);
+        test_manual_queue_reset(true, i);
+    }
+    puts("PASS 20 superseded recovery preserves live events, request queues and fast ACKs");
+    test_manual_payload();
+    puts("PASS 21 recovery handles byte tails, user copy failure and detach before submission");
+    test_link_up_during_readiness();
+    puts("PASS 22 link-up supersedes a probe even when transport is already ready");
+    test_manual_endpoint_reset(true);
+    test_manual_endpoint_reset(false);
+    puts("PASS 23 only the current endpoint reset can request re-init and report success");
+    test_superseded_reboot_timeout(false);
+    test_superseded_reboot_timeout(true);
+    puts("PASS 24 a superseded reboot timeout cannot request re-init");
     return 0;
 }
