@@ -159,7 +159,7 @@ void dxrt_device_init_early(struct dxdev *dev)
         struct dw_edma *dw __free(dx_pcie_io) = dx_pcie_io_begin(num, NULL);
 
         if (dw)
-            dxrt_bind_pcie_resources(dev, false);
+            dxrt_bind_pcie_resources(dev, true);
     }
 
     /* Register ISR→RT wake-up callbacks eagerly so link/response/event
