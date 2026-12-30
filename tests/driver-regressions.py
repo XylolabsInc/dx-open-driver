@@ -92,6 +92,9 @@ static void probe_publish(struct dw_edma *dw)
     rt_message = rt / "dxrt_drv_message.c"
     recovery = rt / "dxrt_drv_recovery.c"
     fast = rt / "dxrt_fast.inc"
+    yield from functions(rt_message, "dxrt_range_ok")
+    yield next(line for line in rt_message.read_text().splitlines()
+               if line.startswith("#define DXRT_MSG_DATA_SIZE"))
     yield section(rt_message.read_text(), "enum {\n    DXRT_QUEUE_PROTO_V1",
                   "u32 dxrt_queue_proto_current")
     yield from functions(rt_message, "dxrt_queue_proto_current", "dxrt_fw_offers_queue_v2",

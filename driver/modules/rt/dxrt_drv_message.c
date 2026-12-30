@@ -196,6 +196,14 @@ void dxrt_device_init(struct dxdev* dev)
 }
 
 #define INTERNAL_BUFF_MAX   (1024)
+/* What the mailbox can hold, without the header in front of data[]. */
+#define DXRT_MSG_DATA_SIZE  sizeof_field(dxrt_device_message_t, data)
+
+/* [addr, addr + size) lies inside [lo, end); no sum that can wrap. */
+static bool dxrt_range_ok(u64 lo, u64 end, u64 addr, u64 size)
+{
+    return addr >= lo && addr <= end && size <= end - addr;
+}
 /* size : The number of bytes */
 static int dxrt_copy_to_user_io(int num, void __user *dest, void __iomem *src, size_t size)
 {
@@ -522,7 +530,7 @@ static int dxrt_msg_general(struct dxdev *dev, dxrt_message_t *msg, struct dxrt_
                 ret = -EBUSY;
                 goto unlock_msg;
             }
-            if (msg->size>0 && msg->size<sizeof(dxrt_device_message_t)) {
+            if (msg->size>0 && msg->size<=DXRT_MSG_DATA_SIZE) {
                 if (dxrt_copy_from_user_io(num, DXRT_MSG_DATA_ADDR(dev), (void __user*)msg->data, msg->size)) {
                     pr_debug("%d: %s: failed.\n", num, __func__);
                     ret = -EFAULT;
@@ -534,7 +542,7 @@ static int dxrt_msg_general(struct dxdev *dev, dxrt_message_t *msg, struct dxrt_
             ret = dxrt_wait_ack_binding(dev, ctx ? ctx->binding : NULL, 1, true);
             if (ret == 0) {
                 u32 dev_msg_size = dx_msg_read32(dev, size);
-                if (dev_msg_size>0 && dev_msg_size<sizeof(dxrt_device_message_t)) {
+                if (dev_msg_size>0 && dev_msg_size<=DXRT_MSG_DATA_SIZE) {
                     /* Snapshot the actual device reply under the mailbox lock.
                      * The execution window never trusts a user copy of IDENTIFY. */
                     if (ctx && msg->cmd == DXRT_CMD_IDENTIFY_DEVICE &&
@@ -840,8 +848,8 @@ static int dxrt_write_mem(struct dxdev* dev, dxrt_message_t *msg, struct dxrt_fi
             pr_err( MODULE_NAME "%d: %s: invalid channel.\n", num, __func__);
             return -EINVAL;
         }
-        if ( meminfo.base + meminfo.offset < dev->mem_addr ||
-            meminfo.base + meminfo.offset + meminfo.size > dev->mem_addr + dev->mem_size )
+        if (!dxrt_range_ok(dev->mem_addr, dev->mem_addr + dev->mem_size,
+                meminfo.base + meminfo.offset, meminfo.size))
         {
             pr_err("%d: %s: invalid address: %llx + %x @ %llx, %llx \n",
                 num,
@@ -1675,8 +1683,8 @@ static int dxrt_read_mem(struct dxdev* dev, dxrt_message_t* msg, struct dxrt_fil
             pr_err( MODULE_NAME "%d: %s: invalid channel.\n", num, __func__);
             return -EINVAL;
         }
-        if ( meminfo.base + meminfo.offset < dev->mem_addr - 0x100000 ||
-            meminfo.base + meminfo.offset + meminfo.size > dev->mem_addr + dev->mem_size )
+        if (!dxrt_range_ok(dev->mem_addr - 0x100000, dev->mem_addr + dev->mem_size,
+                meminfo.base + meminfo.offset, meminfo.size))
         {
             pr_err("%d: %s: invalid address: %llx + %x @ %llx, %llx \n",
                 num,
@@ -1799,7 +1807,7 @@ static int dxrt_soc_custom(struct dxdev* dev, dxrt_message_t* msg, struct dxrt_f
             mutex_unlock(&dev->msg_lock);
             return -EBUSY;
         }
-        if (msg->size>0 && msg->size<sizeof(dxrt_device_message_t))
+        if (msg->size>0 && msg->size<=DXRT_MSG_DATA_SIZE)
         {
             char *buffer = kmalloc(msg->size, GFP_KERNEL);
             if (!buffer) {
@@ -1821,7 +1829,7 @@ static int dxrt_soc_custom(struct dxdev* dev, dxrt_message_t* msg, struct dxrt_f
         if (ret == 0)
         {
             u32 dev_msg_size = dx_msg_read32(dev, size);
-            if (dev_msg_size>0 && dev_msg_size<sizeof(dxrt_device_message_t))
+            if (dev_msg_size>0 && dev_msg_size<=DXRT_MSG_DATA_SIZE)
             {
                 ret = dxrt_copy_to_user_io(num, (void __user*)msg->data, DXRT_MSG_DATA_ADDR(dev), dev_msg_size);
             }
@@ -2008,6 +2016,10 @@ static int dxrt_upload_firmware(struct dxdev* dev, dxrt_message_t* msg, struct d
         int8_t boot_step;
         uint32_t size = 1*1024*1024;
 
+        if (!msg->size || msg->size > size) {
+            pr_err("%s:%d invalid firmware size %u\n", __func__, num, msg->size);
+            return -EINVAL;
+        }
         vaddr = dma_alloc_coherent(dev->dev, size, &dma_addr, GFP_KERNEL);
         if (!vaddr) {
             pr_err("%s:%d Failed to allocate coherent memory\n", __func__, num);
@@ -2078,7 +2090,7 @@ static int dxrt_reset_device(struct dxdev* dev, dxrt_message_t* msg, struct dxrt
     } else {
         if (dev->msg) {
             mutex_lock(&dev->msg_lock);
-            if (msg->size>0 && msg->size<sizeof(dxrt_device_message_t)) {
+            if (msg->size>0 && msg->size<=DXRT_MSG_DATA_SIZE) {
                 ret = dxrt_copy_from_user_io(num, DXRT_MSG_DATA_ADDR(dev),
                     (void __user *)msg->data, msg->size);
                 if (ret)
@@ -2392,7 +2404,7 @@ static int dxrt_wait_fw_reboot_complete(struct dxdev *dev,
         void *payload = NULL;
 
         mutex_lock(&dev->msg_lock);
-        if (msg->size > 0 && msg->size < sizeof(dxrt_device_message_t)) {
+        if (msg->size > 0 && msg->size <= DXRT_MSG_DATA_SIZE) {
             payload = kmalloc(msg->size, GFP_KERNEL);
             if (!payload || copy_from_user(payload, (void __user *)msg->data, msg->size)) {
                 pr_warn(MODULE_NAME "%d: %s: payload copy failed (ignored, FW reboots regardless)\n",

@@ -228,6 +228,7 @@ typedef struct { int cmd, sub_cmd; void *data; u32 size; } dxrt_message_t;
 typedef struct { u32 req_id; } dxrt_request_acc_t;
 typedef struct { u32 ready_flags; } dx_download_msg;
 typedef struct { u32 cmd, sub_cmd, ack, size; u8 data[64]; } dxrt_device_message_t;
+#define sizeof_field(type, member) sizeof(((type *)0)->member)
 typedef struct { u32 magic, seq, flags, resv; } dx_pcie_ping_req_t;
 typedef struct { u32 magic, seq, ready_flags, resv, fw_ver, uptime_ms, resv0, resv1; }
     dx_pcie_pong_resp_t;
@@ -1556,6 +1557,20 @@ static void test_superseded_reboot_timeout(bool phase_b)
     finish_recovery();
 }
 
+static void test_range_bounds(void)
+{
+    const u64 lo = 0x10000000, end = lo + 0x10000;
+
+    assert(dxrt_range_ok(lo, end, lo, 0x10000));
+    assert(dxrt_range_ok(lo, end, end - 64, 64));
+    assert(dxrt_range_ok(lo, end, end, 0));
+    assert(!dxrt_range_ok(lo, end, end - 64, 65));
+    assert(!dxrt_range_ok(lo, end, lo - 1, 1));
+    assert(!dxrt_range_ok(lo, end, lo, ~0ULL));
+    /* addr + size wraps past zero and would compare below end. */
+    assert(!dxrt_range_ok(lo, end, ~0ULL - 0xfff, 0x2000));
+}
+
 int main(void)
 {
     bool publication_ok = true;
@@ -1621,5 +1636,7 @@ int main(void)
     test_superseded_reboot_timeout(false);
     test_superseded_reboot_timeout(true);
     puts("PASS 24 a superseded reboot timeout cannot request re-init");
+    test_range_bounds();
+    puts("PASS 25 the memory window check rejects overruns and wrapped ranges");
     return 0;
 }
