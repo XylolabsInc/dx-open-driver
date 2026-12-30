@@ -7,7 +7,7 @@ set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 kernel=$(uname -r)
 name=dxm1-open
-version=3.3.1
+version=3.3.2
 usr_src=${DXM1_USR_SRC:-/usr/src}  # changed by tests/install-plan.sh only
 src=$usr_src/$name-$version
 boot_conf=${DXM1_BOOT_CONF:-/etc/modprobe.d/dx_dma.conf}  # changed by tests/install-plan.sh only

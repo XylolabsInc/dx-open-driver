@@ -17,7 +17,7 @@
   <a href="docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-Linux kernel driver for the DEEPX DX-M1, packaged for DKMS as `dxm1-open` 3.3.1.
+Linux kernel driver for the DEEPX DX-M1, packaged for DKMS as `dxm1-open` 3.3.2.
 The full source of the `dx_dma` and `dxrt_driver` modules is in
 [driver/modules](driver/modules). It is based on DEEPX's GPL-2.0
 [dx_rt_npu_linux_driver v2.7.1](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.1),
@@ -44,7 +44,7 @@ On Ubuntu or Debian:
 
 ```sh
 sudo apt install -y dkms git build-essential "linux-headers-$(uname -r)" kmod psmisc pciutils
-git clone --branch v0.2.1 --depth 1 https://github.com/XylolabsInc/dx-open-driver.git
+git clone --branch v0.2.2 --depth 1 https://github.com/XylolabsInc/dx-open-driver.git
 cd dx-open-driver
 sudo ./install.sh   # with Secure Boot on, enroll the DKMS key first
 ./install.sh --status
@@ -53,7 +53,7 @@ sudo ./install.sh   # with Secure Boot on, enroll the DKMS key first
 `install.sh` builds the two modules from the source in this repository while the old driver still runs, then switches over and loads them. It downloads nothing. The output of `--status` should contain these lines, with your kernel version in the first, followed by the device nodes, including `/dev/dxrt0`:
 
 ```text
-dxm1-open/3.3.1, 7.0.0-48-generic, x86_64: installed
+dxm1-open/3.3.2, 7.0.0-48-generic, x86_64: installed
 module: dx_dma loaded
 module: dxrt_driver loaded
 ```
@@ -78,7 +78,7 @@ With Secure Boot on, the kernel loads the modules only if the key that DKMS sign
    | --- | --- | --- |
    | Ubuntu, Linux Mint | `sudo update-secureboot-policy --new-key` | `/var/lib/shim-signed/mok/MOK.der` |
    | Debian 13 or newer | `sudo dkms generate_mok` | `/var/lib/dkms/mok.pub` |
-   | Debian 12 | `sudo bash driver/prepare.sh /usr/src/dxm1-open-3.3.1 && sudo dkms build dxm1-open/3.3.1` | `/var/lib/dkms/mok.pub` |
+   | Debian 12 | `sudo bash driver/prepare.sh /usr/src/dxm1-open-3.3.2 && sudo dkms build dxm1-open/3.3.2` | `/var/lib/dkms/mok.pub` |
 
 2. Run `sudo mokutil --import CERTIFICATE` with the path from the table. It asks for a one-time password.
 3. Reboot, choose `Enroll MOK` in the blue screen and enter the password. The DKMS README has [pictures](https://github.com/dkms-project/dkms#secure-boot).
@@ -122,9 +122,9 @@ To go back to an older version that `dkms status` still lists, as root:
 ```sh
 old=3.2.3  # the version to go back to
 rmmod dxrt_driver dx_dma
-dkms uninstall dxm1-open/3.3.1 -k "$(uname -r)"
+dkms uninstall dxm1-open/3.3.2 -k "$(uname -r)"
 dkms install "dxm1-open/$old" -k "$(uname -r)"
-dkms remove dxm1-open/3.3.1 --all
+dkms remove dxm1-open/3.3.2 --all
 modprobe dxrt_driver
 ```
 
@@ -148,7 +148,7 @@ reboot. See [recovery and reset](docs/recovery-and-reset.md).
 
 | dxm1-open | Execution ABI | dx-open-runtime |
 | --- | --- | --- |
-| 3.3.0, 3.3.1 | 3 + ABI 4 (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) | Synchronous `Session` by default; opt-in `--async-reap`, `Session::run_chain`, and `dx_uapi` probes |
+| 3.3.0, 3.3.1, 3.3.2 | 3 + ABI 4 (`FAST_CAPS_V2`, `EXEC_SUBMIT`/`EXEC_WAIT`, `EXEC_CHAIN`) | Synchronous `Session` by default; opt-in `--async-reap`, `Session::run_chain`, and `dx_uapi` probes |
 
 ## Documentation
 

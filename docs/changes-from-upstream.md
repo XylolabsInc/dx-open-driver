@@ -20,6 +20,7 @@
 | 11 | 2026-12-30 | Drop replies left over from before `dxrt_driver` was reloaded, so that a new request can't receive an old reply. |
 | 12 | 2026-12-30 | End a wait for the card's acknowledgment with `ENODEV` when the card is removed, instead of holding the removal until the time limit. |
 | 13 | 2026-12-30 | A signal that ends an event wait now returns an error to the caller instead of an empty event. |
+| 14 | 2026-12-30 | Serialize recovery with link changes and resets. A readiness check or manual recovery that a newer link-down or reset had overtaken could still report the card ready, hung or recovered, clear newer events or send it a command. A link-up now also ends open fast sessions. |
 
 Adapted to v2.7.1 on 2026-12-23:
 

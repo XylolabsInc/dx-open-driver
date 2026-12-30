@@ -52,10 +52,10 @@ installs the missing tools. We ran 3.3.0 with card
 firmware 2.8.1, and earlier releases also with 2.7.6.
 Read the firmware version after the install below.
 
-Clone the `v0.2.1` release. Nothing after this step needs the network:
+Clone the `v0.2.2` release. Nothing after this step needs the network:
 
 ```sh
-git clone --branch v0.2.1 --depth 1 https://github.com/XylolabsInc/dx-open-driver.git
+git clone --branch v0.2.2 --depth 1 https://github.com/XylolabsInc/dx-open-driver.git
 cd dx-open-driver
 ```
 
@@ -92,7 +92,7 @@ sudo fuser /dev/dxrt* /dev/dx_dma*
 mokutil --sb-state        # if it prints SecureBoot enabled, enroll the key first
 ./install.sh --dry-run    # lists other driver versions, changes nothing
 sudo ./install.sh
-./install.sh --status   # dxm1-open/3.3.1 ... installed, both modules loaded, then the device nodes
+./install.sh --status   # dxm1-open/3.3.2 ... installed, both modules loaded, then the device nodes
 dx_open_rt --info       # from dx-open-runtime; firmware and device memory, e.g. fw=2.7.6
 dx_open_rt --caps       # execution ABI and limits
 dx_open_rt --dma-test   # 4 MiB bit-exact write_GB/s=... read_GB/s=...
@@ -110,7 +110,7 @@ Common failures:
 - `Run as root (sudo ./install.sh ...).` → run `sudo ./install.sh`.
 - `Install kernel headers for <release>` (install) or `Kernel configuration is invalid.` (build) → `sudo apt install "linux-headers-$(uname -r)"`.
 - `Active client holds /dev/dxrt0. Close all DX-M1 clients first.` → stop the PID from `sudo fuser /dev/dxrt0` and rerun.
-- `/usr/src/dxm1-open-3.3.1 holds another build of dxm1-open 3.3.1` or `its source folder ... is missing` → run the commands that the installer prints, then install again.
+- `/usr/src/dxm1-open-3.3.2 holds another build of dxm1-open 3.3.2` or `its source folder ... is missing` → run the commands that the installer prints, then install again.
 - `Build directory must be empty` → pass a new `mktemp -d` directory.
 - `modprobe` refuses the modules and `mokutil --sb-state` says `SecureBoot enabled` → [enroll the DKMS key](../README.md#secure-boot), then run `sudo ./install.sh` again.
 - `EIO` on every client after a firmware timeout → [recover the card](../README.md#recover-from-eio); do not reload `dxrt_driver`.
@@ -119,4 +119,4 @@ Outputs:
 
 - `driver/prepare.sh OUT` copies `modules/`, `dkms.conf`, `release.ver` and the license files to `OUT`.
 - `driver/build.sh OUT` adds `OUT/dx_dma.ko` and `OUT/dxrt_driver.ko`.
-- `install.sh` puts the DKMS source in `/usr/src/dxm1-open-3.3.1` and the modules under `/lib/modules/$(uname -r)/updates/dkms/` (it prints their paths at the end). DKMS keeps its build log in `/var/lib/dkms/dxm1-open/3.3.1/build/make.log`. It writes `/etc/modprobe.d/dx_dma.conf` if that file is missing. The device nodes are `/dev/dxrt*`; a debug build also creates `/dev/dx_dma*`.
+- `install.sh` puts the DKMS source in `/usr/src/dxm1-open-3.3.2` and the modules under `/lib/modules/$(uname -r)/updates/dkms/` (it prints their paths at the end). DKMS keeps its build log in `/var/lib/dkms/dxm1-open/3.3.2/build/make.log`. It writes `/etc/modprobe.d/dx_dma.conf` if that file is missing. The device nodes are `/dev/dxrt*`; a debug build also creates `/dev/dx_dma*`.
