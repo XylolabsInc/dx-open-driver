@@ -507,7 +507,11 @@ static void dxrt_query_msi_imwr(struct dxdev *dev)
  *        -ETIMEDOUT if an error occurs during waiting from response of deepx device
  *        -ENOMEM    if an error occurs during memory allocation on kernel space
  */
-static int dxrt_msg_general(struct dxdev *dev, dxrt_message_t *msg, struct dxrt_file_ctx *ctx)
+/* @identify: filled from the mailbox if the card's reply holds a whole
+ * dxrt_device_info_t, otherwise left as it is.
+ */
+static int dxrt_msg_mailbox(struct dxdev *dev, dxrt_message_t *msg,
+                            struct dxrt_file_ctx *ctx, dxrt_device_info_t *identify)
 {
     int ret, num = dev->id;
     (void)ctx;
@@ -556,6 +560,8 @@ static int dxrt_msg_general(struct dxdev *dev, dxrt_message_t *msg, struct dxrt_
                             info.num_dma_ch && info.num_dma_ch <= DX_PCIE_RESP_NUM)
                             ctx->fast_info = info;
                     }
+                    if (identify && dev_msg_size >= sizeof(*identify))
+                        dx_memcpy_fromio32(identify, DXRT_MSG_DATA_ADDR(dev), sizeof(*identify));
                     ret = dxrt_copy_to_user_io(num, (void __user*)(msg->data), DXRT_MSG_DATA_ADDR(dev), dev_msg_size);
                 }
             }
@@ -583,6 +589,11 @@ unlock_msg:
     return ret;
 }
 
+static int dxrt_msg_general(struct dxdev *dev, dxrt_message_t *msg, struct dxrt_file_ctx *ctx)
+{
+    return dxrt_msg_mailbox(dev, msg, ctx, NULL);
+}
+
 /*
  * dxrt_identify_device - Read data from the dxrt device
  * @dev: The deepx device on kernel
@@ -600,7 +611,7 @@ unlock_msg:
 static int dxrt_identify_device(struct dxdev* dev, dxrt_message_t *msg, struct dxrt_file_ctx *ctx)
 {
     int ret, num = dev->id;
-    dxrt_device_info_t info;
+    dxrt_device_info_t info = {};
     (void)ctx;
     pr_debug("%s: %d, %d: %llx, %d\n", __func__, dev->id, dev->type, (uint64_t)msg->data, msg->size);
     info.type = dev->type;
@@ -660,12 +671,13 @@ static int dxrt_identify_device(struct dxdev* dev, dxrt_message_t *msg, struct d
             }
         } else { 
             if (dev->msg) {
-                ret = dxrt_msg_general(dev, msg, ctx);
+                dxrt_device_info_t reply = {};
+
+                ret = dxrt_msg_mailbox(dev, msg, ctx, &reply);
                 if (ret<0) return ret;
-                if (copy_from_user(&info, (void __user*)(msg->data), sizeof(info))) {
-                    pr_err("%d: %s failed to copy data from user space.\n", num, __func__);
-                    return -EFAULT;
-                }
+                if (!reply.mem_size)
+                    return ret;
+                info = reply;
                 pr_debug("%d: %s: [%llx, %llx], %d\n", num, __func__,
                     info.mem_addr, info.mem_size,
                     info.num_dma_ch);
@@ -2329,7 +2341,7 @@ static int dxrt_handle_rt_drv_info_sub(struct dxdev* dev, dxrt_message_t* msg, s
             break;
         case DRVINFO_CMD_GET_RT_INFO_V2:
             if (msg->data!=NULL) {
-                struct dxrt_drv_info_v2 info;
+                struct dxrt_drv_info_v2 info = {};
                 ssize_t suffix_len;
 
                 info.driver_version = DXRT_MOD_VERSION_NUMBER;

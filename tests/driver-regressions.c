@@ -1569,6 +1569,12 @@ static void test_range_bounds(void)
     assert(!dxrt_range_ok(lo, end, lo, ~0ULL));
     /* addr + size wraps past zero and would compare below end. */
     assert(!dxrt_range_ok(lo, end, ~0ULL - 0xfff, 0x2000));
+
+    assert(dx_sgdma_len_ok(0x1001, 1));
+    assert(dx_sgdma_len_ok(0x1001, UINT32_MAX));
+    assert(!dx_sgdma_len_ok(0x1001, 0));
+    assert(!dx_sgdma_len_ok(0x1000, (size_t)UINT32_MAX + 1));
+    assert(!dx_sgdma_len_ok(ULONG_MAX - 10, 11));
 }
 
 int main(void)
@@ -1637,6 +1643,6 @@ int main(void)
     test_superseded_reboot_timeout(true);
     puts("PASS 24 a superseded reboot timeout cannot request re-init");
     test_range_bounds();
-    puts("PASS 25 the memory window check rejects overruns and wrapped ranges");
+    puts("PASS 25 window and DMA length checks reject overruns, wraps and empty transfers");
     return 0;
 }

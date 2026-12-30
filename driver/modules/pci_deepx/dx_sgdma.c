@@ -70,6 +70,14 @@ static void char_sgdma_unmap_user_buf(struct dx_dma_io_cb *cb, bool write)
 	cb->pages_nr = 0;
 }
 
+/* A length of 0 at an unaligned address still counts one page, and a DMA
+ * descriptor of length 0 is not an empty transfer.
+ */
+static bool dx_sgdma_len_ok(unsigned long addr, size_t len)
+{
+	return len && len <= U32_MAX && len <= ULONG_MAX - addr;
+}
+
 static int char_sgdma_map_user_buf_to_sgl(struct dx_dma_io_cb *cb, bool write, int dev_n, int dma_n)
 {
 	struct sg_table *sgt = &cb->sgt;
@@ -82,7 +90,7 @@ static int char_sgdma_map_user_buf_to_sgl(struct dx_dma_io_cb *cb, bool write, i
 	int i;
 	int rv;
 
-	if (pages_nr == 0)
+	if (!dx_sgdma_len_ok((unsigned long)buf, len) || pages_nr == 0)
 		return -EINVAL;
 
 	/* Pre-registered buffer: already pinned and dma_map_sg()'d, so the whole

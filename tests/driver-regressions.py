@@ -93,6 +93,7 @@ static void probe_publish(struct dw_edma *dw)
     recovery = rt / "dxrt_drv_recovery.c"
     fast = rt / "dxrt_fast.inc"
     yield from functions(rt_message, "dxrt_range_ok")
+    yield from functions(pcie / "dx_sgdma.c", "dx_sgdma_len_ok")
     yield next(line for line in rt_message.read_text().splitlines()
                if line.startswith("#define DXRT_MSG_DATA_SIZE"))
     yield section(rt_message.read_text(), "enum {\n    DXRT_QUEUE_PROTO_V1",
