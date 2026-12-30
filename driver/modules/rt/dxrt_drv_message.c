@@ -2081,6 +2081,8 @@ static int dxrt_handle_event(struct dxdev* dev, dxrt_message_t* msg, struct dxrt
     pr_debug(MODULE_NAME "%d:%d %s: start to wait. error %d\n", num, current->tgid, __func__, dev->error);
     {
         dx_pcie_dequeue_event_response(num, &dev_event);
+        if (dev_event.event_type == DXRT_EVENT_NONE && signal_pending(current))
+            return -ERESTARTSYS;
         if (dev_event.event_type == DXRT_EVENT_ERROR) {
             dev->error = dev_event.dx_rt_err.err_code;
             dev->notify = NTFY_NONE;
