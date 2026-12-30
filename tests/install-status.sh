@@ -20,7 +20,7 @@ check() {
 mkdir "$stub/empty" "$stub/installed" "$stub/none"
 # `dkms status -m` prints nothing and exits 0 for a module that is not registered.
 printf '#!/bin/sh\nexit 0\n' > "$stub/empty/dkms"
-printf '#!/bin/sh\necho "dxm1-open/3.3.0, 7.0.0-48-generic, x86_64: installed"\n' > "$stub/installed/dkms"
+printf '#!/bin/sh\necho "dxm1-open/3.3.1, 7.0.0-48-generic, x86_64: installed"\n' > "$stub/installed/dkms"
 chmod +x "$stub/empty/dkms" "$stub/installed/dkms"
 for cmd in dirname uname ls; do
     ln -s "$(command -v "$cmd")" "$stub/none/$cmd"
@@ -53,5 +53,5 @@ devices only-dx-dma /dev/dx_dma0 $'/dev/dx_dma0\ndevices: none (/dev/dxrt* absen
 devices no-nodes "" "devices: none (/dev/dxrt* absent)"
 
 check not-installed "$stub/empty:$PATH" "dkms: dxm1-open not installed"
-check installed "$stub/installed:$PATH" "dxm1-open/3.3.0, 7.0.0-48-generic, x86_64: installed"
+check installed "$stub/installed:$PATH" "dxm1-open/3.3.1, 7.0.0-48-generic, x86_64: installed"
 check no-dkms "$stub/none" "dkms: not found"

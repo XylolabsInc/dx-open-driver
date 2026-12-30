@@ -17,6 +17,9 @@
 | 8 | 2026-12-15 | Free the memory of an abandoned transfer after a later reset or when the card is removed. |
 | 9 | 2026-12-15 | Keep that memory if the channel state can't be read. Clear open acknowledgments after a link recovery. Return `ENODEV` if a doorbell fails. |
 | 10 | 2026-12-22 | Replace `strncpy`, which Linux 7.2 and later no longer have, with `strscpy`. Set the address of the high-priority queue. Without it, `--recover` wrote to a wrong address on the card. |
+| 11 | 2026-12-30 | Drop replies left over from before `dxrt_driver` was reloaded, so that a new request can't receive an old reply. |
+| 12 | 2026-12-30 | End a wait for the card's acknowledgment with `ENODEV` when the card is removed, instead of holding the removal until the time limit. |
+| 13 | 2026-12-30 | A signal that ends an event wait now returns an error to the caller instead of an empty event. |
 
 Adapted to v2.7.1 on 2026-12-23:
 
