@@ -694,12 +694,6 @@ static int dxrt_schedule_notify_binding(struct dxdev *dev, struct dw_edma *bindi
     return ret;
 }
 
-static int __maybe_unused dxrt_schedule_notify(struct dxdev *dev, dxrt_message_t *msg,
-                                               dx_shced_data data, bool interruptible)
-{
-    return dxrt_schedule_notify_binding(dev, NULL, msg, data, interruptible);
-}
-
 /*
  * dxrt_schedule - Send scheduler datas to the dxrt device
  * @dev: The deepx device on kernel structure

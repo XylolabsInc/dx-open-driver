@@ -267,7 +267,7 @@ static void fast_unschedule(struct dxrt_file_ctx *ctx)
 			if (!ret && fast_alive(ctx)) {
 				disable_queue(d, data.queue);
 				atomic_inc(&d->sched_gen);
-				if (dxrt_schedule_notify(d, &msg, data, false))
+				if (dxrt_schedule_notify_binding(d, NULL, &msg, data, false))
 					pr_warn("dx_fast: failed to remove schedule %u\n", bound);
 			}
 			break;
