@@ -1155,7 +1155,7 @@ inline void dx_pcie_start_profile(int type, uint64_t size, int dev_n, int dma_n,
 {
 	dx_pcie_profiler_t *p;
 
-	if (!READ_ONCE(g_perf_enabled))
+	if (!READ_ONCE(g_perf_enabled) || dev_n >= DX_PCIE_PROF_DEV_MAX)
 		return;
 
 	p = &g_pcie_prof[dev_n][dma_n][ch_n][type];
@@ -1196,7 +1196,7 @@ inline void dx_pcie_end_profile(int type, uint64_t size, int dev_n, int dma_n, i
 	dx_pcie_profiler_t *p;
 	uint64_t elapsed_t;
 
-	if (!READ_ONCE(g_perf_enabled))
+	if (!READ_ONCE(g_perf_enabled) || dev_n >= DX_PCIE_PROF_DEV_MAX)
 		return;
 
 	p = &g_pcie_prof[dev_n][dma_n][ch_n][type];

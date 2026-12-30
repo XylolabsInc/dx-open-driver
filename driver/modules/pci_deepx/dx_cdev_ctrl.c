@@ -185,6 +185,8 @@ static int dx_get_current_width(struct dw_edma *dw)
 void dx_pcie_get_driver_info(struct deepx_pcie_info *info, int dev_id)
 {
 	struct dw_edma *dw = dx_dev_list_get(dev_id);
+	/* Callers copy the whole struct out, padding included. */
+	memset(info, 0, sizeof(*info));
 
 	info->driver_version = DRV_MOD_VERSION_NUMBER;
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 2, 0))
