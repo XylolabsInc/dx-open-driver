@@ -508,7 +508,8 @@ static void dxrt_query_msi_imwr(struct dxdev *dev)
  *        -ENOMEM    if an error occurs during memory allocation on kernel space
  */
 /* @identify: filled from the mailbox if the card's reply holds a whole
- * dxrt_device_info_t, otherwise left as it is.
+ * dxrt_device_info_t, otherwise left as it is. The answer area is cleared
+ * instead of taking the caller's bytes, so those can't pass for a reply.
  */
 static int dxrt_msg_mailbox(struct dxdev *dev, dxrt_message_t *msg,
                             struct dxrt_file_ctx *ctx, dxrt_device_info_t *identify)
@@ -534,7 +535,9 @@ static int dxrt_msg_mailbox(struct dxdev *dev, dxrt_message_t *msg,
                 ret = -EBUSY;
                 goto unlock_msg;
             }
-            if (msg->size>0 && msg->size<=DXRT_MSG_DATA_SIZE) {
+            if (identify) {
+                dx_memset_io32(DXRT_MSG_DATA_ADDR(dev), 0, sizeof(*identify));
+            } else if (msg->size>0 && msg->size<=DXRT_MSG_DATA_SIZE) {
                 if (dxrt_copy_from_user_io(num, DXRT_MSG_DATA_ADDR(dev), (void __user*)msg->data, msg->size)) {
                     pr_debug("%d: %s: failed.\n", num, __func__);
                     ret = -EFAULT;
@@ -673,7 +676,8 @@ static int dxrt_identify_device(struct dxdev* dev, dxrt_message_t *msg, struct d
             if (dev->msg) {
                 dxrt_device_info_t reply = {};
 
-                ret = dxrt_msg_mailbox(dev, msg, ctx, &reply);
+                /* Only the plain IDENTIFY sets the memory window. */
+                ret = dxrt_msg_mailbox(dev, msg, ctx, msg->sub_cmd ? NULL : &reply);
                 if (ret<0) return ret;
                 if (!reply.mem_size)
                     return ret;
@@ -1922,11 +1926,16 @@ static int dxrt_update_firmware(struct dxdev* dev, dxrt_message_t* msg, struct d
             (uint64_t)(msg->data),
             dx_pcie_get_download_region(num),
             0,
-            (msg->size>size) ? size : msg->size
+            msg->size
         };
         pr_debug(MODULE_NAME "%d: %s: %llx, %llx, %x, %x\n", 
             num, __func__, meminfo.data, meminfo.base, meminfo.offset, meminfo.size
         );
+        /* The card is told msg->size, so a cut image must not be sent. */
+        if (msg->data != NULL && msg->size > size) {
+            pr_err("%d: %s: firmware image of %u bytes is too large\n", num, __func__, msg->size);
+            return -EINVAL;
+        }
 
         if (dev->msg) {
             bool reset_expected = !(msg->sub_cmd & FWUPDATE_DEV_UNRESET);

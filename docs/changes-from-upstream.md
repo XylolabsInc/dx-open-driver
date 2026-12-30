@@ -21,7 +21,7 @@
 | 12 | 2026-12-30 | End a wait for the card's acknowledgment with `ENODEV` when the card is removed, instead of holding the removal until the time limit. |
 | 13 | 2026-12-30 | A signal that ends an event wait now returns an error to the caller instead of an empty event. |
 | 14 | 2026-12-30 | Serialize recovery with link changes and resets. A readiness check or manual recovery that a newer link-down or reset had overtaken could still report the card ready, hung or recovered, clear newer events or send it a command. A link-up now also ends open fast sessions. |
-| 15 | 2026-12-31 | Bound caller and card lengths: a firmware upload is refused unless it fits its 1 MiB buffer, mailbox payloads must fit the data area, and memory transfer ranges are checked without a sum that can wrap, a DMA of length 0 is refused, the device memory window comes from the card's own reply instead of the caller's buffer, and two replies no longer carry unset kernel stack bytes. DEEPX v2.7.1 lacks these checks. |
+| 15 | 2026-12-31 | Bound caller and card lengths: a firmware upload or update is refused unless it fits its 1 MiB buffer or download area, mailbox payloads must fit the data area, and memory transfer ranges are checked without a sum that can wrap, a DMA of length 0 is refused, the device memory window comes from the card's own reply instead of the caller's buffer, and two replies no longer carry unset kernel stack bytes. DEEPX v2.7.1 lacks these checks. |
 
 Adapted to v2.7.1 on 2026-12-23:
 
