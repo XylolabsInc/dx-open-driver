@@ -3,8 +3,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/assets/xylolabs-lockup-dark.svg">
-    <img src="https://raw.githubusercontent.com/XylolabsInc/dx-open-runtime/main/assets/xylolabs-lockup.svg" alt="Xylolabs" width="320">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/XylolabsInc/xylo-npu-runtime/main/assets/xylolabs-lockup-dark.svg">
+    <img src="https://raw.githubusercontent.com/XylolabsInc/xylo-npu-runtime/main/assets/xylolabs-lockup.svg" alt="Xylolabs" width="320">
   </picture>
 </p>
 
@@ -23,7 +23,7 @@ The full source of the `dx_dma` and `dxrt_driver` modules is in
 [dx_rt_npu_linux_driver v2.7.1](https://github.com/DEEPX-AI/dx_rt_npu_linux_driver/tree/v2.7.1),
 with [our changes](docs/changes-from-upstream.md) on top. DEEPX's message
 ioctl is unchanged, so `libdxrt.so` should keep working,
-and [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime)
+and [dx-open-runtime](https://github.com/XylolabsInc/xylo-npu-runtime)
 uses the extra execution ioctls.
 
 ## Quickstart with agents
@@ -64,7 +64,7 @@ The sources of other `dxm1-open` versions and of DEEPX's package are kept. To se
 
 At boot, Linux loads `dx_dma` for the card but not `dxrt_driver`. The installer adds the missing line, `softdep dx_dma post: dxrt_driver`, in `/etc/modprobe.d/dx_dma.conf`, as DEEPX's own package does. If that file already has other content, it is left alone and the installer prints the line for you to add.
 
-To use the card without root, add the [udev rule](#device-permissions). Then install [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime) and read the firmware version with `dx_open_rt --info`.
+To use the card without root, add the [udev rule](#device-permissions). Then install [dx-open-runtime](https://github.com/XylolabsInc/xylo-npu-runtime) and read the firmware version with `dx_open_rt --info`.
 
 For a Thunderbolt or USB4 enclosure, see [thunderbolt-linux/README.md](thunderbolt-linux/README.md). [driver/README.md](driver/README.md) describes the source folders and build scripts, and [docs/agent-quickstart.md](docs/agent-quickstart.md) lists common failures.
 

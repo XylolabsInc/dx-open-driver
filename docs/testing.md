@@ -36,7 +36,7 @@ Time per token with the fast path of 3.1.0, 128-token prompt, 128 greedy tokens,
 
 ## Reproduce the checks
 
-`make test` and `make test-driver` need no card. The probes below need an idle DX-M1 and the [runtime's tools](https://github.com/XylolabsInc/dx-open-runtime/blob/main/tools/README.md).
+`make test` and `make test-driver` need no card. The probes below need an idle DX-M1 and the [runtime's tools](https://github.com/XylolabsInc/xylo-npu-runtime/blob/main/tools/README.md).
 
 | Probe | Pass |
 | --- | --- |

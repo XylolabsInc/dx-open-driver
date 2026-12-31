@@ -52,4 +52,4 @@ Paths are relative to `driver/modules/`. Files not listed are unchanged from [v2
 
 - `GPL-2.0-only` ([LICENSE](../LICENSE)): `README.md`, `AGENTS.md`, `Makefile`, `install.sh`, `docs/`, `tests/` and the scripts, `dkms.conf` and README in `driver/`.
 - `Apache-2.0` ([thunderbolt-linux/LICENSE](../thunderbolt-linux/LICENSE)): `thunderbolt-linux/`.
-- `Apache-2.0`: the Rust runtime, in [dx-open-runtime](https://github.com/XylolabsInc/dx-open-runtime/blob/main/LICENSE).
+- `Apache-2.0`: the Rust runtime, in [dx-open-runtime](https://github.com/XylolabsInc/xylo-npu-runtime/blob/main/LICENSE).
