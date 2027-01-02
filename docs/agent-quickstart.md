@@ -78,12 +78,13 @@ out=$(mktemp -d) && bash driver/build.sh "$out" && (cd "$out" && ls *.ko)
 
 Expected output: `dx_dma.ko` and `dxrt_driver.ko`, one per line. To build
 for another installed kernel, pass its release as the second argument:
-`bash driver/build.sh "$(mktemp -d)" KERNEL_RELEASE`. `make build OUT=DIR`
-empties `DIR` and runs the same build.
+`bash driver/build.sh "$(mktemp -d)" KERNEL_RELEASE`. `build.sh` runs `make`
+with `-j4`; set `JOBS` to change that. `make build OUT=DIR` empties `DIR` and
+runs the same build.
 
 Install and check (needs root and the device). If `fuser` prints a PID, stop
 that client first; without `sudo` it misses other users' processes. If
-`mokutil --sb-state` prints `SecureBoot enabled`, [enroll the DKMS key](../README.md#secure-boot)
+`mokutil --sb-state` prints `SecureBoot enabled`, [enroll the DKMS key](https://github.com/XylolabsInc/xylo-npu-runtime/blob/main/docs/device-interface.md#secure-boot)
 before `sudo ./install.sh`. Otherwise the installer unloads the old driver and
 the new one can't load.
 
@@ -93,15 +94,20 @@ mokutil --sb-state        # if it prints SecureBoot enabled, enroll the key firs
 ./install.sh --dry-run    # lists other driver versions, changes nothing
 sudo ./install.sh
 ./install.sh --status   # dxm1-open/3.3.3 ... installed, both modules loaded, then the device nodes
-dx_open_rt --info       # from dx-open-runtime; firmware and device memory, e.g. fw=2.7.6
+dx_open_rt --info       # from xylo-npu-runtime; firmware and device memory, e.g. fw=2.7.6
 dx_open_rt --caps       # execution ABI and limits
 dx_open_rt --dma-test   # 4 MiB bit-exact write_GB/s=... read_GB/s=...
 ```
 
+[`driver/dkms.conf`](../driver/dkms.conf) sets `AUTOINSTALL="yes"`, so DKMS
+rebuilds the modules when a new kernel is installed. `install.sh` keeps the
+sources of other `dxm1-open` and `dxrt-driver-dkms` versions; pass
+`--remove-old` to delete them.
+
 Run the `dx_open_rt` checks only while nothing else uses the card. For a
-Thunderbolt or USB4 enclosure, use `./install.sh --thunderbolt` and follow
-[thunderbolt-linux/README.md](../thunderbolt-linux/README.md). Users other than
-root need the [udev rule](../README.md#device-permissions). `install.sh` exits 1 when it
+Thunderbolt or USB4 enclosure, use `./install.sh --thunderbolt` and follow the
+[Thunderbolt and USB4 guide](https://github.com/XylolabsInc/xylo-npu-runtime/blob/main/docs/device-interface.md#thunderbolt-and-usb4). Users other than
+root need the [udev rule](https://github.com/XylolabsInc/xylo-npu-runtime/blob/main/docs/device-interface.md#device-permissions). `install.sh` exits 1 when it
 needs root or finds an active client and 2 on an unknown option. `--status`
 needs no root and exits 0 with or without a card.
 
@@ -112,8 +118,8 @@ Common failures:
 - `Active client holds /dev/dxrt0. Close all DX-M1 clients first.` → stop the PID from `sudo fuser /dev/dxrt0` and rerun.
 - `/usr/src/dxm1-open-3.3.3 holds another build of dxm1-open 3.3.3` or `its source folder ... is missing` → run the commands that the installer prints, then install again.
 - `Build directory must be empty` → pass a new `mktemp -d` directory.
-- `modprobe` refuses the modules and `mokutil --sb-state` says `SecureBoot enabled` → [enroll the DKMS key](../README.md#secure-boot), then run `sudo ./install.sh` again.
-- `EIO` on every client after a firmware timeout → [recover the card](../README.md#recover-from-eio); do not reload `dxrt_driver`.
+- `modprobe` refuses the modules and `mokutil --sb-state` says `SecureBoot enabled` → [enroll the DKMS key](https://github.com/XylolabsInc/xylo-npu-runtime/blob/main/docs/device-interface.md#secure-boot), then run `sudo ./install.sh` again.
+- `EIO` on every client after a firmware timeout → [recover the card](https://github.com/XylolabsInc/xylo-npu-runtime/blob/main/docs/troubleshooting.md#recover-a-fenced-device); do not reload `dxrt_driver`.
 
 Outputs:
 
